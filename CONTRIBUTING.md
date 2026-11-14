@@ -2,7 +2,7 @@
 
 Start with the demo, repository groups and upgrade-planning recipes in [README.md](README.md), then follow its local worker recipe. [ARCHITECTURE.md](ARCHITECTURE.md) describes the community-service design; [INTEGRATIONS.md](INTEGRATIONS.md) covers external agents and links their official documentation. This release plans, queues and produces local proposals. Sandboxed validation, subscription sign-in and shared coordination remain future work.
 
-Use Python 3.11 or newer and run:
+Use Python 3.13 or newer and run:
 
 ```powershell
 python -m unittest discover -s tests -v

@@ -6,7 +6,7 @@ This document defines the design and release boundaries. The README and CLI help
 
 ## Local MVP boundary
 
-The initial scope is a Python 3.11+ CLI using the standard library:
+The initial scope is a Python 3.13+ CLI using the standard library:
 
 | Local baseline | Later stages |
 | --- | --- |

@@ -1,6 +1,6 @@
 # Use OSS Sweep from Codex, Claude Code, or Antigravity
 
-Yes: an agent with terminal access can call OSS Sweep as a local CLI. Open this directory in the agent, use a Python 3.11+ interpreter, and allow the required file/network operations under the agent's normal permissions. For another workspace, install OSS Sweep into that interpreter and select absolute `--config`, `--state-dir`, and optionally `--repos-file` paths. The repository list otherwise lives beside the configuration as `oss-sweep-repos.json`. No account credentials need to be copied between agents.
+Yes: an agent with terminal access can call OSS Sweep as a local CLI. Open this directory in the agent, use a Python 3.13+ interpreter, and allow the required file/network operations under the agent's normal permissions. For another workspace, install OSS Sweep into that interpreter and select absolute `--config`, `--state-dir`, and optionally `--repos-file` paths. The repository list otherwise lives beside the configuration as `oss-sweep-repos.json`. No account credentials need to be copied between agents.
 
 | Agent | Entry point |
 | --- | --- |

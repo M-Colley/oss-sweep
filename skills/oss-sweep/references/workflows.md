@@ -1,6 +1,6 @@
 # Operating OSS Sweep
 
-Resolve the launcher `scripts/oss_sweep.py` relative to this skill. In the examples, `LAUNCHER` means that absolute path; replace it when constructing the actual command. Use Python 3.11+ and pass arguments as a list when a tool supports it.
+Resolve the launcher `scripts/oss_sweep.py` relative to this skill. In the examples, `LAUNCHER` means that absolute path; replace it when constructing the actual command. Use Python 3.13+ and pass arguments as a list when a tool supports it. Check the selected interpreter with `python --version`; if it is older, select a supported interpreter or activate its virtual environment before running the examples.
 
 ```text
 python LAUNCHER --json repos list

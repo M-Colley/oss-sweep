@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,15 @@ from oss_sweep.tasks import build_prompt
 
 
 class CLITests(unittest.TestCase):
+    def test_module_rejects_unsupported_python_before_starting_a_command(self):
+        error = io.StringIO()
+        with patch("sys.version_info", (3, 12, 0)), redirect_stderr(error), patch.object(cli, "main") as command:
+            with self.assertRaises(SystemExit) as stopped:
+                runpy.run_module("oss_sweep", run_name="__main__")
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("requires Python 3.13 or newer", error.getvalue())
+        command.assert_not_called()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

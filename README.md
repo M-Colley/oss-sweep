@@ -6,7 +6,7 @@ Contribute local model compute or an API budget to open source maintenance. Try 
 python -m oss_sweep demo
 ```
 
-Requires Python 3.11+. Run commands from this directory. OSS Sweep itself uses only Python's standard library; the repositories you select have their own libraries, tools and build requirements. The demo saves a synthetic bug, an example patch and a local snapshot-check report, then prints their paths. No model calls, repository commands or tests run.
+Requires Python 3.13+. Run commands from this directory using a Python 3.13+ interpreter (`python --version` checks the selected version). OSS Sweep itself uses only Python's standard library; the repositories you select have their own libraries, tools and build requirements. The demo saves a synthetic bug, an example patch and a local snapshot-check report, then prints their paths. No model calls, repository commands or tests run.
 
 ## Get the project
 
