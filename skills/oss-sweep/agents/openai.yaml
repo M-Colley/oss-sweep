@@ -1,0 +1,4 @@
+interface:
+  display_name: "OSS Sweep"
+  short_description: "Improve open source with focused, reviewable fixes"
+  default_prompt: "Use $oss-sweep to review selected repositories, fix a concrete problem, and prepare a concise PR with appropriate evidence."

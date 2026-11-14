@@ -1,0 +1,225 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from oss_sweep import cli, providers
+from oss_sweep.tasks import build_prompt
+
+
+class CLITests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.config = self.root / "policy.toml"
+        self.state = self.root / "state"
+        self.assertEqual(self.invoke("init")[0], 0)
+        code, demo = self.invoke("demo")
+        self.assertEqual(code, 0)
+        self.task_path, self.result_path = Path(demo["task"]), Path(demo["result"])
+        self.task = json.loads(self.task_path.read_text(encoding="utf-8"))
+        self.result = self.result_path.read_text(encoding="utf-8")
+
+    def invoke(self, *args):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            code = cli.main(["--json", "--config", str(self.config), "--state-dir", str(self.state), *map(str, args)])
+        output = stdout.getvalue() or stderr.getvalue()
+        return code, json.loads(output)
+
+    def configure_provider(self, kind="ollama", **replacements):
+        text = self.config.read_text(encoding="utf-8")
+        text = text.replace('kind = "manual"', f'kind = "{kind}"')
+        text = text.replace('model = ""', 'model = "test-model"')
+        text = text.replace("max_output_tokens = 4096", "max_output_tokens = 64")
+        if kind == "openai":
+            text = text.replace('base_url = "http://127.0.0.1:11434"', 'base_url = "https://api.openai.com/v1"')
+            text = text.replace('input_per_million = "0"', 'input_per_million = "2"')
+            text = text.replace('output_per_million = "0"', 'output_per_million = "4"')
+        for before, after in replacements.items():
+            text = text.replace(before, after)
+        self.config.write_text(text, encoding="utf-8")
+
+    def budget(self):
+        code, result = self.invoke("budget")
+        self.assertEqual(code, 0)
+        return result
+
+    def test_init_is_atomic_and_refuses_to_overwrite_policy(self):
+        original = self.config.read_bytes()
+        code, result = self.invoke("init")
+        self.assertEqual(code, 2)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".oss-sweep-*")), [])
+
+    def test_manual_export_import_does_not_call_models_or_trust_execution_claims(self):
+        proposal = json.loads(self.result)
+        proposal.update(tests="passed", commands_executed=True, publication="published")
+        self.result_path.write_text(json.dumps(proposal), encoding="utf-8")
+        with patch.object(cli, "GitHubClient") as github, patch.object(providers, "complete") as infer:
+            code, exported = self.invoke("export-task", self.task_path)
+            self.assertEqual(code, 0)
+            self.assertFalse(exported["usage_tracked"])
+            self.assertTrue(Path(exported["prompt"]).is_absolute())
+            self.assertIn("untrusted data", Path(exported["prompt"]).read_text(encoding="utf-8"))
+            code, imported = self.invoke("import-result", self.task_path, "--result", self.result_path)
+            self.assertEqual(code, 0)
+            github.assert_not_called()
+            infer.assert_not_called()
+        report = json.loads(Path(imported["report"]).read_text(encoding="utf-8"))
+        self.assertEqual(report["diff_check"]["status"], "matches_snapshot")
+        self.assertFalse(report["usage"]["tracked"])
+        self.assertFalse(report["commands_executed"])
+        self.assertEqual(report["publication"], "local_only")
+        for key in ("tests", "builds", "benchmarks"):
+            self.assertEqual(report[key], "not_run")
+            self.assertNotIn(key, report["proposal"])
+        self.assertEqual(self.budget()["used"]["jobs"], 0)
+
+    def test_dry_run_estimates_without_credentials_reservations_or_calls(self):
+        with patch.object(providers, "complete") as infer:
+            code, result = self.invoke("review", self.task_path, "--dry-run")
+        self.assertEqual(code, 0)
+        infer.assert_not_called()
+        expected_input = len((providers.SYSTEM_PROMPT + build_prompt(self.task)).encode("utf-8")) + 2048
+        self.assertEqual(result["reservation_estimate"]["input_tokens"], expected_input)
+        self.assertEqual(result["calls_made"], 0)
+        self.assertEqual(self.budget()["reserved"]["jobs"], 0)
+        self.assertEqual(self.budget()["used"]["jobs"], 0)
+
+    def test_paid_review_settles_usage_and_duplicate_attempt_cannot_call_twice(self):
+        self.configure_provider("openai")
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fake-test-key"}), patch.object(
+            providers, "complete", return_value=providers.ProviderResult(self.result, 40, 10)
+        ) as infer:
+            code, result = self.invoke("review", self.task_path)
+            self.assertEqual(code, 0)
+            report = json.loads(Path(result["report"]).read_text(encoding="utf-8"))
+            self.assertEqual(report["model"], "test-model")
+            self.assertEqual(report["provider"], "openai")
+            self.assertEqual(report["attempt"], "first")
+            self.assertIsInstance(report["reservation_id"], str)
+            self.assertFalse(report["overrun"])
+            code, duplicate = self.invoke("review", self.task_path)
+            self.assertEqual(code, 2)
+            self.assertIn("already reserved", duplicate["error"])
+            self.assertEqual(infer.call_count, 1)
+            code, _ = self.invoke("review", self.task_path, "--attempt", "retry-1")
+            self.assertEqual(code, 0)
+            self.assertEqual(infer.call_count, 2)
+        self.assertEqual(self.budget()["used"], {"tokens": 100, "microusd": 240, "jobs": 2})
+
+    def test_weekly_budget_blocks_inference_before_any_request(self):
+        self.configure_provider(**{"weekly_tokens = 100000": "weekly_tokens = 1"})
+        with patch.object(providers, "complete") as infer:
+            code, result = self.invoke("review", self.task_path)
+        self.assertEqual(code, 2)
+        self.assertIn("budget exceeded", result["error"])
+        infer.assert_not_called()
+        self.assertEqual(self.budget()["used"]["jobs"], 0)
+        self.assertEqual(self.budget()["reserved"]["jobs"], 0)
+
+    def test_reported_overrun_is_visible_and_blocks_followup_inference(self):
+        self.configure_provider()
+        with patch.object(providers, "complete", return_value=providers.ProviderResult(self.result, 120000, 1)) as infer:
+            code, result = self.invoke("review", self.task_path)
+            self.assertEqual(code, 0)
+            self.assertTrue(result["usage"]["overrun"])
+            code, _ = self.invoke("review", self.task_path, "--attempt", "after-overrun")
+            self.assertEqual(code, 2)
+            self.assertEqual(infer.call_count, 1)
+        self.assertEqual(self.budget()["used"]["tokens"], 120001)
+
+    def test_provider_and_paid_rates_are_validated_before_reserving(self):
+        self.configure_provider("openai", **{'input_per_million = "2"': 'input_per_million = "0"'})
+        with patch.object(providers, "complete") as infer:
+            code, result = self.invoke("review", self.task_path)
+        self.assertEqual(code, 2)
+        self.assertIn("positive input and output", result["error"])
+        infer.assert_not_called()
+        self.assertEqual(self.budget()["reserved"]["jobs"], 0)
+
+    def test_invalid_result_returns_three_and_remains_charged(self):
+        self.configure_provider()
+        with patch.object(providers, "complete", return_value=providers.ProviderResult("not json", 11, 9)):
+            code, result = self.invoke("review", self.task_path)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["status"], "invalid_result")
+        self.assertEqual(Path(result["raw"]).read_text(encoding="utf-8"), "not json")
+        self.assertEqual(Path(result["diff"]).read_text(encoding="utf-8"), "")
+        self.assertEqual(self.budget()["used"], {"tokens": 20, "microusd": 0, "jobs": 1})
+
+    def test_known_failure_settles_exact_usage_unknown_failure_charges_reservation(self):
+        self.configure_provider("openai")
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "fake-test-key"}):
+            code, preview = self.invoke("review", self.task_path, "--dry-run")
+            self.assertEqual(code, 0)
+            estimate = preview["reservation_estimate"]
+            with patch.object(providers, "complete", side_effect=providers.ProviderError("Incomplete response", 20, 10)):
+                code, known = self.invoke("review", self.task_path)
+            self.assertEqual(code, 2)
+            self.assertEqual(known["usage"]["total_tokens"], 30)
+            self.assertEqual(known["usage"]["microusd"], 80)
+            with patch.object(providers, "complete", side_effect=providers.ProviderError("Timed out")):
+                code, unknown = self.invoke("review", self.task_path, "--attempt", "unknown")
+            self.assertEqual(code, 2)
+            self.assertEqual(unknown["usage"]["accounting"], "full_reservation_charged_usage_unknown")
+            self.assertIsNone(unknown["usage"]["overrun"])
+        self.assertEqual(self.budget()["used"], {
+            "tokens": 30 + estimate["tokens"], "microusd": 80 + estimate["microusd"], "jobs": 2,
+        })
+        self.assertEqual(self.budget()["reserved"]["jobs"], 0)
+
+    def test_import_invalid_diff_cannot_modify_the_snapshot(self):
+        original = self.task_path.read_bytes()
+        proposal = json.loads(self.result)
+        proposal["unified_diff"] = proposal["unified_diff"].replace("-    return sum(values) // len(values)", "-    return missing_source")
+        self.result_path.write_text(json.dumps(proposal), encoding="utf-8")
+        code, result = self.invoke("import-result", self.task_path, "--result", self.result_path)
+        self.assertEqual(code, 3)
+        self.assertEqual(result["diff_check"]["status"], "invalid")
+        self.assertEqual(self.task_path.read_bytes(), original)
+        self.assertFalse((self.state / "src").exists())
+
+    def test_task_limits_and_two_mib_file_bound_prevent_inference(self):
+        self.configure_provider(**{"max_context_bytes = 48000": "max_context_bytes = 1"})
+        with patch.object(providers, "complete") as infer:
+            code, result = self.invoke("review", self.task_path)
+            self.assertEqual(code, 2)
+            self.assertIn("context byte limit", result["error"])
+            oversized = self.root / "oversized.json"
+            oversized.write_bytes(b" " * (cli.MAX_INPUT_BYTES + 1))
+            code, _ = self.invoke("review", oversized)
+            self.assertEqual(code, 2)
+            infer.assert_not_called()
+
+    def test_prepare_and_discover_write_reviewable_absolute_paths(self):
+        with patch.object(cli, "prepare_task", return_value=self.task) as prepare, patch.object(cli, "GitHubClient") as github:
+            code, result = self.invoke("prepare", "oss-sweep/demo", "--kind", "bugfix", "--objective", "fractional mean", "--file", "src/average.py")
+            self.assertEqual(code, 0)
+            self.assertTrue(Path(result["task"]).is_absolute())
+            self.assertEqual(json.loads(Path(result["task"]).read_text())["base_sha"], "0" * 40)
+            self.assertFalse(result["tree_truncated"])
+            self.assertEqual(result["omitted_count"], 0)
+            self.assertEqual(prepare.call_args.args[5], ["src/average.py"])
+            github.return_value.discover.return_value = {"returned": 1, "repositories": [{"repository": "oss-sweep/demo"}]}
+            destination = self.root / "found.json"
+            self.config.unlink()
+            code, found = self.invoke("discover", "--query", "language:Python", "--limit", "1", "--out", destination)
+            self.assertEqual(code, 0)
+            self.assertEqual(found["output"], str(destination.resolve()))
+            self.assertEqual(json.loads(destination.read_text())["returned"], 1)
+
+    def test_weekly_currency_cap_floors_fractional_micro_usd(self):
+        text = self.config.read_text().replace('weekly_usd = "5.00"', 'weekly_usd = "0.0000009"')
+        self.config.write_text(text)
+        self.assertEqual(self.budget()["caps"]["microusd"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

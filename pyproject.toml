@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oss-sweep"
+version = "0.4.0"
+description = "Local-first, budgeted AI maintenance proposals for open source repositories"
+requires-python = ">=3.11"
+readme = "README.md"
+license = {text = "MIT"}
+dependencies = []
+
+[project.scripts]
+oss-sweep = "oss_sweep.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["oss_sweep*"]
+
+[tool.setuptools.data-files]
+"share/oss-sweep/skills/oss-sweep" = ["skills/oss-sweep/SKILL.md"]
+"share/oss-sweep/skills/oss-sweep/agents" = ["skills/oss-sweep/agents/openai.yaml"]
+"share/oss-sweep/skills/oss-sweep/scripts" = ["skills/oss-sweep/scripts/oss_sweep.py"]
+"share/oss-sweep/skills/oss-sweep/references" = ["skills/oss-sweep/references/workflows.md", "skills/oss-sweep/references/pull-requests.md"]

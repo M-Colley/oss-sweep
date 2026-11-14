@@ -1,0 +1,10 @@
+.oss-sweep/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.env
+.*.lock
+skill.local.json

@@ -1,0 +1,262 @@
+# OSS Sweep
+
+Contribute local model compute or an API budget to open source maintenance. Try a demo with no account, configuration, network access or inference credits:
+
+```powershell
+python -m oss_sweep demo
+```
+
+Requires Python 3.11+. Run commands from this directory. OSS Sweep itself uses only Python's standard library; the repositories you select have their own libraries, tools and build requirements. The demo saves a synthetic bug, an example patch and a local snapshot-check report, then prints their paths. No model calls, repository commands or tests run.
+
+## Get the project
+
+```powershell
+git clone https://github.com/M-Colley/oss-sweep.git
+cd oss-sweep
+```
+
+The same repository supplies Codex, Claude Code and Antigravity. Their installers use the same skill and PR guidance.
+
+## Use it as an agent skill
+
+Install the included workflow for Codex:
+
+```powershell
+python -m oss_sweep skill install
+```
+
+Then invoke it in your agent:
+
+```text
+$oss-sweep Review my selected repositories, fix one verified issue and prepare a local PR draft with the validation and dependency status.
+```
+
+The skill defaults to the current agent's model. It includes issue/PR deduplication, existing labels, upstream blockers, meaningful tests, independent review and concise PR descriptions. Publication follows the user's requested scope; a local PR draft does not publish anything. Physical-model assumptions need relevant expert validation.
+
+For other hosts, choose one installation target:
+
+```powershell
+python -m oss_sweep skill install --agent claude
+python -m oss_sweep skill install --agent antigravity
+```
+
+Codex uses `$oss-sweep`; Claude Code and Antigravity use `/oss-sweep`. Current default personal directories are `~/.agents/skills`, `~/.claude/skills` and `~/.gemini/config/skills`, respectively. If the skill is not listed, refresh the host's skills or start a new session. See the official [Codex](https://learn.chatgpt.com/docs/build-skills), [Claude Code](https://code.claude.com/docs/en/skills) and [Antigravity](https://antigravity.google/docs/skills) documentation.
+
+The portable source is [skills/oss-sweep/SKILL.md](skills/oss-sweep/SKILL.md). `skill show` displays the source and target. Existing installed skills are preserved; use an explicit `--path` for another location. `--workspace PATH` selects a shared data workspace when installing. The launcher keeps that workspace across sessions so changing the agent's working directory does not silently create another budget ledger. Local installation pointers stay out of source control.
+
+No additional model API key is needed for current-agent reviews. This does not add automatic background dispatch or percentage-based host quota enforcement. See [INTEGRATIONS.md](INTEGRATIONS.md) for the CLI and file-exchange alternatives.
+
+## Choose repositories
+
+Save projects in a named group, using GitHub names or clone URLs:
+
+```powershell
+python -m oss_sweep repos add OWNER/REPO https://github.com/ANOTHER/REPO git@github.com:THIRD/REPO.git --group my-libraries
+python -m oss_sweep repos list --group my-libraries
+python -m oss_sweep repos import repositories.txt --group my-libraries
+```
+
+Replace the example names with your chosen projects. A text import contains one repository per line; blank lines and `#` comment lines are ignored. Imports also accept a JSON array of names/URLs, saved discovery JSON, or an existing repository registry, merging its repositories into the selected group. `repos` alone lists your saved groups; `repos remove OWNER/REPO --group my-libraries` removes a membership.
+
+See [examples/repositories.txt](examples/repositories.txt) for a small import example.
+
+The shareable list lives in `oss-sweep-repos.json` beside your configuration path. Use global `--repos-file PATH` to choose another list. Repository selection does not require initialization, a model, or an API key.
+
+Save a bounded search directly into a group:
+
+```powershell
+python -m oss_sweep discover --query 'language:Python topic:python-library stars:10..500 archived:false fork:false' --limit 20 --group python-libraries
+```
+
+`discover --group NAME` saves its results; `--save` without a group uses `default`. Search coverage is reported, since GitHub cannot return every matching repository through one query.
+
+## Plan library upgrades
+
+Prepare dependency work for a group and inspect it before generating proposals:
+
+```powershell
+python -m oss_sweep upgrade-libs --group my-libraries --python 3.15 --dry-run
+python -m oss_sweep upgrade-libs --group my-libraries --python 3.15 --enqueue
+python -m oss_sweep queue
+```
+
+This reads pinned source manifests and public PyPI/npm release metadata, then prepares tasks for review. The first command saves no task and queues nothing, including when `--enqueue` is also supplied. These planning commands need no configuration or inference account; missing configuration uses default source limits. A configured worker or an external agent can later produce the proposals. See [agent integrations](INTEGRATIONS.md) for Codex, Claude Code and Antigravity workflows and their official documentation.
+
+You can also name repositories directly, combine groups, exclude a project, or focus on packages:
+
+```powershell
+python -m oss_sweep upgrade-libs OWNER/REPO --package numpy,requests --python 3.15 --out .oss-sweep/dependency-task.json
+python -m oss_sweep upgrade-deps --group python-libraries --group my-libraries --exclude OWNER/REPO --package pypi:numpy --limit 40
+```
+
+`upgrade-deps` is an alias. Repeat `--package` or separate names with commas; optional prefixes include `python:`/`pypi:`, `node:`/`npm:` and `unity:`. By default, proposals preserve existing major versions and the project's minimum Python version. Use `--allow-major` to request migration proposals with breaking changes explained. `--python 3.15` adds a compatibility requirement for Python dependencies.
+
+Explicit repositories and selected groups are combined and deduplicated. With neither, `prepare` and `upgrade-libs` use all saved repositories. Both default to a maximum selection of 20; use `--limit` up to 100. An oversized selection produces an error instead of silently dropping projects. `--out` names one task file and requires a single selected repository.
+
+Release checks default to `--check-latest`, with at most 20 unique registry lookups across the invocation; `--max-lookups` accepts 0–100. Candidates are metadata, not proof of compatibility or a resolved upgrade. Unsupported versions, lookup failures, dynamic declarations and missing context remain visible. Unity manifests are inventoried, but Unity package/Editor targets are not automatically verified. With insufficient version evidence, the reviewer must explain what is missing and return an empty diff rather than guess.
+
+`--offline` skips package registries only: GitHub source reads still need a connection. No planning command installs project dependencies, regenerates lockfiles, modifies source repositories, or calls a model. Proposed upgrades need the project's package manager, regression tests and CI/build validation before use.
+
+Repositories without matching supported declarations are reported as skipped and are never queued for a paid no-op review. Static inventory joins continued requirements lines and retains their environment markers without evaluating them.
+
+## Start a local worker
+
+Start Ollama and replace `YOUR_INSTALLED_MODEL` with the exact name of a model you already have installed:
+
+```powershell
+python -m oss_sweep init --provider ollama --model YOUR_INSTALLED_MODEL --weekly-tokens 100000 --weekly-usd 0 --weekly-jobs 10
+python -m oss_sweep doctor
+```
+
+`init` creates `oss-sweep.toml` and refuses to overwrite existing policy. If already initialized, use `configure --provider ollama --model YOUR_INSTALLED_MODEL` instead. `configure` changes only requested settings and preserves the others, including context limits.
+
+`doctor` checks configuration and budget settings. For Ollama it reads the local installed-model list; for OpenAI it checks local key/rate setup without an inference request. Follow its next-step guidance to resolve a problem.
+
+Prepare a task for a real public repository, replacing `OWNER/REPO` and selecting relevant files:
+
+```powershell
+python -m oss_sweep prepare OWNER/REPO --kind python-wheel --target 3.15 --objective 'Propose the changes needed to build and test wheels on Python 3.15.' --file pyproject.toml --enqueue
+python -m oss_sweep worker --dry-run
+python -m oss_sweep worker
+python -m oss_sweep queue
+python -m oss_sweep budget
+```
+
+Preparation saves a commit-pinned source bundle and queues its immutable snapshot. The dry run previews the selected work and budget estimate without claiming tasks or calling a model. `worker` processes one queued task by default. Follow its printed report and proposed-diff paths to review the result.
+
+Add `--file path/to/source.py` and `--file tests/test_source.py` when they establish the problem. Automatic selection is a bounded starting point. Other kinds are `bugfix`, `performance`, `dependency-upgrade` and `unity-upgrade`; Unity Editor work requires an explicit target version. Use `upgrade-libs` for dependency inventory and release-evidence preparation.
+
+## What works today
+
+- Bounded GitHub repository search with explicit relevance queries and visible search coverage.
+- Shareable repository lists, named groups, URL/file imports and saved discovery results.
+- Commit-pinned source bundles with content hashes, context limits and deterministic task IDs.
+- Dependency-upgrade planning with static Python/Node/Unity inventory and bounded PyPI/npm release candidates.
+- Bug-fix, performance, Python-wheel and Unity-upgrade task types with static investigation hints.
+- Local Ollama and OpenAI Responses API-key adapters; manual prompt export/result import for other agents.
+- A portable agent skill with shared-workspace installation and PR review guidance.
+- Transactional SQLite weekly token, estimated USD and job budgets, including concurrent reservations.
+- A persistent local task queue, atomic claims and bounded single-task/batch workers.
+- Guided initialization/configuration, non-inference diagnostics and readable summaries with explicit JSON output.
+- Local JSON reports and proposed diffs; exact text-context checks against the selected source snapshot.
+
+This is a proposal-generation prototype. It does not run repository code, apply patches, build wheels, run Unity, submit PRs, implement ChatGPT sign-in, or coordinate volunteers. Reports explicitly record that tests/builds/benchmarks have not run. See [the architecture and roadmap](ARCHITECTURE.md) for those next stages.
+
+## Queue and batch work
+
+Queue existing task files or a directory containing them; directory imports are limited to 100 task files:
+
+```powershell
+python -m oss_sweep enqueue .oss-sweep/tasks
+python -m oss_sweep worker --max-jobs 10 --dry-run
+python -m oss_sweep worker --max-jobs 10
+python -m oss_sweep queue show TASK_ID
+```
+
+Duplicate IDs preserve the original task and state; enqueueing completed work does not run it again. The queue and budget persist in separate SQLite files under `.oss-sweep`. Concurrent workers sharing that directory claim work atomically and use the same ledger.
+
+To wait for new work for a bounded period:
+
+```powershell
+python -m oss_sweep worker --watch --max-jobs 10 --max-seconds 300 --poll-seconds 5
+```
+
+The time bound governs waiting and dispatch. A model request can continue after a connection timeout, so this cannot establish a provider spending deadline.
+
+Provider failures stop a batch, leaving its remaining tasks queued. The worker never retries a failed request automatically.
+
+| Queue state | Next step |
+| --- | --- |
+| `queued` | Run `worker`, or use `queue cancel TASK_ID` |
+| `completed` | Review the proposal and its validation requirements |
+| `blocked` / `interrupted` | Check `doctor` and `budget`; fix the pre-inference problem, then explicitly use `queue retry TASK_ID` |
+| `running` | Let the worker finish; if it crashed, use `queue recover TASK_ID` |
+| `failed` / `needs_review` | Inspect artifacts and provider usage; these states never replay automatically |
+
+Recovery changes running work to `needs_review` without dispatching another request. `queue retry` accepts only confirmed pre-inference blocked/interrupted work. Running tasks cannot be cancelled through the queue.
+
+Commands show readable summaries by default. Scripts must request JSON explicitly; `--json` works before or after the subcommand:
+
+```powershell
+python -m oss_sweep --json queue
+python -m oss_sweep budget --json
+python -m oss_sweep queue show TASK_ID --out .oss-sweep/task-details.json
+```
+
+Artifact paths are absolute. Optionally install with `python -m pip install -e .`, then use `oss-sweep`. Global `--config PATH`, `--state-dir PATH` and `--repos-file PATH` select another policy, worker state directory and repository list.
+
+## Find and prepare work
+
+Start with narrow, explicit searches. A star range can help surface smaller projects; it is not a measure of project quality.
+
+```powershell
+python -m oss_sweep discover --query 'language:Python topic:python-library stars:10..500 archived:false fork:false' --limit 20 --out .oss-sweep/candidates.json
+python -m oss_sweep prepare OWNER/REPO --kind python-wheel --target 3.15 --objective 'Identify the changes needed to build and test wheels on Python 3.15.' --file pyproject.toml
+python -m oss_sweep prepare --group python-libraries --kind python-wheel --target 3.15 --objective 'Propose and explain the changes needed for Python 3.15 wheel builds and tests.' --enqueue
+```
+
+Discovery, preparation, export/import and enqueueing work before initialization with default source limits. Replace `OWNER/REPO` with a real repository; the group example uses repositories saved in the earlier recipe. Add `--enqueue` to save and queue tasks directly, or use their returned paths with `enqueue`, `export-task` or a configured one-off `review`. Generic `prepare` accepts multiple repository arguments, repeated `--group` and `--exclude`, using the same selection limit as `upgrade-libs`.
+
+GitHub reads `GITHUB_TOKEN` when present; unauthenticated public reads also work within GitHub's limits. Discovery returns at most 1,000 search results and makes at most ten search requests. Filters, search truncation and request counts are visible. This cannot enumerate every relevant repository. Source preparation downloads only regular UTF-8 files within configured byte limits; task metadata is separately bounded. Automatic selection is a starting point, not a complete code review.
+
+## API and manual alternatives
+
+To switch existing configuration to paid OpenAI API usage, choose an available model and replace the rate placeholders with its current numeric USD-per-million prices:
+
+```powershell
+python -m oss_sweep configure --provider openai --model YOUR_AVAILABLE_MODEL --weekly-usd 5 --input-rate INPUT_USD_PER_MILLION --output-rate OUTPUT_USD_PER_MILLION
+python -m oss_sweep doctor
+```
+
+Run plain `init` first if no configuration exists. Set `OPENAI_API_KEY` in your environment before inference. Both rates must be positive. Each review makes one Responses request, without silent retries or billing fallbacks. Ollama endpoints must be HTTP loopback addresses.
+
+For another local or hosted agent, prepare a task and exchange its prompt/result without creating an inference configuration:
+
+```powershell
+python -m oss_sweep export-task TASK_PATH
+python -m oss_sweep import-result TASK_PATH --result RESULT_JSON_PATH
+```
+
+No `init` or provider key is required for this exchange. External model usage is untracked; this ledger cannot constrain calls made in another application. [INTEGRATIONS.md](INTEGRATIONS.md) provides complete host-agent recipes, billing distinctions and official documentation links. The available integration is the CLI/file exchange; OSS Sweep ships no MCP server. Configured one-off automated reviews remain available through `review TASK_PATH`, with `--dry-run` for a preview.
+
+## Budget semantics
+
+Change selected caps without resetting your provider or other settings:
+
+```powershell
+python -m oss_sweep configure --weekly-tokens 200000 --weekly-jobs 20
+python -m oss_sweep budget
+```
+
+```toml
+[budget]
+weekly_tokens = 100000
+weekly_usd = "5.00"
+weekly_jobs = 10
+```
+
+These are independent local caps, resetting Monday at 00:00 UTC. All processes sharing the same database account against the same allowance. Separate installations or databases do not share a budget.
+
+Before inference, the worker reserves a generous input-token estimate plus the configured maximum output and estimated cost. It settles measured usage when available, including usage attached to unsuccessful responses. An ambiguous failure charges the full reservation; a process crash leaves a pending reservation. Pending reservations carry into the current week until settled. For a deliberate rerun, use `review TASK_PATH --attempt LABEL`; the same task/model/attempt is not billed twice by accidental reruns.
+
+Actual usage above the reservation is recorded as debt and can block subsequent work. Price changes, provider behavior and inference continuing after a connection timeout mean this ledger is a scheduling control, not a guaranteed provider billing ceiling. Provider account limits remain the additional control for real spending. Cached-token discounts are conservatively charged at the configured input rate.
+
+**A percentage of a ChatGPT weekly subscription allowance is a separate integration.** Official documentation describes eligible open source/local apps using Sign in with ChatGPT with provider-managed app limits. That adapter is planned and is not implemented here. A locally entered token budget does not measure a percentage of your ChatGPT quota. Preview limitations also prevent promising a locally enforced output-token ceiling on that subscription route. [Official overview](https://developers.openai.com/siwc/token-sharing-open-source), [app usage controls](https://developers.openai.com/siwc/token-sharing-open-source/profiles-and-sessions), [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+
+## Review quality and validation
+
+A `matches_snapshot` patch status means the old text matches the bounded task bundle. New paths are checked only against that bundle. It does not establish repository-wide applicability, correctness, test success or permission to submit upstream. Source hashes detect accidental bundle changes; they do not authenticate a volunteer or prove a repository's ownership.
+
+Wheel work needs interpreter/ABI/platform-specific installation and test evidence. `py3` and eligible `abi3` wheels can already satisfy Python 3.15; an absent `cp315` filename is insufficient. Unity work needs a suitable Editor, package/asset checks and target builds. Performance work needs repeatable before/after measurements.
+
+The community goal is maintainer-requested work distributed to volunteers who keep their own credentials and budgets, with capacity for smaller projects. The next milestones are a sandboxed Python compatibility pilot, supported subscription sign-in, shared coordination and independently validated results. Maintainer-authorized draft PR publication follows that validation pipeline.
+
+## Development
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+Tests use temporary state, mocked transports and a simulated model on loopback HTTP; they do not spend inference credits. See [ARCHITECTURE.md](ARCHITECTURE.md) for consent, contributor budgets, fair scheduling, credential boundaries, acceptance evidence and the distributed-service roadmap.
+
+MIT licensed. See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidance.

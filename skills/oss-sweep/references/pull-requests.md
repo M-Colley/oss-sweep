@@ -1,0 +1,93 @@
+# Preparing and reviewing pull requests
+
+Use this reference when a maintenance task includes issue triage, patch review or PR preparation. Follow the target repository's contribution guide, PR template, AI-assistance policy, DCO/CLA requirements and required checks.
+
+## Scope and publication
+
+- An instruction to create a PR authorizes that publication within the requested scope. Complete the concrete patch and appropriate checks, then create the PR without asking for the same permission again.
+- Without publication authority, prepare a local patch and PR title/body draft. Do not spontaneously publish issues, comments or PRs.
+- Include upstream publication when it is covered by the user's request; otherwise prepare its local draft and explain the dependency.
+- Creating labels, merging and releasing are separate actions requiring their own authority. Agent review does not replace required human approval or give merge authority.
+- Standard user-authorized contributions can proceed without enrollment in a shared maintenance campaign, subject to repository policy.
+- Keep private communications, credentials and unpublished discussions out of public artifacts. Ground public rationale in repository evidence.
+
+## Triage before changing code
+
+1. Read each relevant issue and linked discussion, then check its current status against the current default branch.
+2. Search open PRs, recently merged changes and upstream dependencies for an existing fix. Inspect their actual diffs and checks before starting parallel work.
+3. Establish a concrete failure or performance problem: trigger, affected versions, observed behavior and expected public behavior. Record missing reproduction evidence explicitly.
+4. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem.
+5. Classify remaining work as actionable, dependent/blocked, already addressed or needing human/domain input. An issue count is not a target for bulk closing or a reason to flood a project with PRs.
+
+Recheck the target branch and relevant pending work before publication. A fix can become obsolete when a dependency, replacement model or related PR lands. Explain the new evidence; close or withdraw public work only when authorized.
+
+## Labels, architectural ownership and dependencies
+
+Read the repository's existing labels and conventions. Map the change onto that vocabulary; do not introduce a universal labeling scheme or create labels as a side effect.
+
+| Dimension | Apply when the project uses it |
+| --- | --- |
+| Architectural layer | For example, task/environment behavior, simulated model/physics, or methods/training configuration |
+| Affected component | Existing subsystem, model family, task or package labels |
+| Work state | The project's existing dependent, blocked or ready-for-review status |
+
+Those layer examples are conditional. Respect the project's actual boundaries rather than reorganizing it to fit them. A task's public success metrics, a model's physical assumptions and a method's optimization choices may have different owners and acceptance tests.
+
+For dependency-related fixes:
+
+- Identify the repository that owns the defect and map upstream work to downstream consumers. Prefer a fix at its owning layer over an unexplained downstream workaround.
+- Record the upstream issue/PR, required commit or release, affected consumer and condition that removes any temporary workaround.
+- Link dependent PRs and use existing dependent/blocked labels when policy and permissions allow. Distinguish “upstream patch exists” from “required release is available and tested.”
+- Recheck pending models, interfaces and releases before expensive validation or rebasing. A newer upstream implementation may remove the failure or change its assumptions.
+- Do not hardcode remembered PR numbers or dependency statuses into a reusable workflow; retrieve their current state.
+
+## Keep the change and tests maintainable
+
+Implement the smallest justified fix. Avoid unrelated refactoring, new dependencies, generic frameworks and cleanup that increases review load without addressing the problem.
+
+Prefer one meaningful regression through a public behavior or supported interface. Where practical, show that it fails on the pinned baseline and passes with the patch. Reuse existing fixtures and extend an existing test when that is clearer than adding another harness.
+
+Do not mirror the implementation with brittle call-order assertions, duplicate snapshots or tests that merely repeat constants from the changed code. Add test cases for distinct behavior, not for volume. Low-impact documentation or configuration edits need appropriate checks rather than invented regression suites.
+
+Run the relevant existing checks. Record the exact commands, environment and results. A proposed test, unexecuted command, successful text-diff check or plausible benchmark is not execution evidence.
+
+## Independent review before maintainer escalation
+
+Give a separate reviewer the problem, base/head revisions, patch and actual validation evidence. Prefer a different model when available within the authorized budget. If only self-review, the same agent or another run of the same model was available, state that limitation; do not claim independent cross-model review.
+
+The reviewer should check:
+
+- Whether the failure is real and the change addresses it without expanding scope.
+- Public behavior, compatibility, dependency assumptions and omitted cases.
+- Whether tests exercise the problem and remain understandable to maintainers.
+- Whether reported checks actually ran against the submitted head.
+- Whether an upstream or pending change makes the patch unnecessary.
+
+The author and reviewer should first resolve disagreements using a reproducer, failing/passing tests, code references, logs or authoritative project documentation. The author fixes the issue or provides a concrete rebuttal, and the reviewer verifies it. Do not turn two agreeing agents into a correctness guarantee.
+
+Escalate unresolved tradeoffs with a short statement of the competing claims, supporting evidence and decision needed. Stop at the budget boundary and record unfinished review. Do not auto-approve a collection of reasonable-looking PRs; humans retain the project's merge and release decisions.
+
+## Simulation, physics and model changes
+
+Distinguish software correctness from scientific plausibility. Changes to physical models, constitutive assumptions, contact behavior, calibration or simulated anatomy need relevant domain expertise as well as code review.
+
+State assumptions, units, parameter sources, supported regimes and known limitations. Identify suitable empirical comparisons, such as observed trajectories, marker positions or measured signals when relevant. Record dataset provenance, preprocessing, evaluation conditions and uncertainty; numerical stability or a passing unit test alone does not validate a physical model.
+
+When upstream models or interfaces are unsettled, prepare cheap scaffolding now: data adapters, unit conversions, small fixtures, evaluation interfaces and documented protocols. Mark the dependency explicitly and defer costly training, large simulations or broad empirical runs until the required versions and assumptions are ready. Ask for expert judgment on unresolved scientific choices rather than inventing it.
+
+## PR description and final handoff
+
+Lead with the concrete problem and resulting behavior. Follow the repository template; otherwise use a short structure such as:
+
+```text
+Problem and behavior: trigger; before/after example; affected versions.
+Change: the minimal fix and any necessary compatibility tradeoff.
+Validation: exact commands, environments, results and unrun checks.
+Dependencies: upstream links, required revision/release, existing labels/status.
+Review: reviewer/tool provenance, what was checked and remaining limitations.
+Human decisions: unresolved assumptions, blocked validation or approval items.
+```
+
+Use plain technical prose, with no promotional claims about agents or inflated certainty. Follow the project's disclosure policy factually and briefly. Reviewer provenance should describe the review that actually happened, including whether a different model was available; do not expose private conversation details.
+
+Publish an authorized PR after a concrete patch and appropriate checks are available, or its validation limitations are clearly stated. Follow the user's requested PR state and repository convention; use draft/dependent status for blocked work. Include enough evidence for focused human review. Before handoff, confirm that the diff, description, dependency status and reported validation match the latest submitted head.

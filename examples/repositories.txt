@@ -1,0 +1,6 @@
+# One GitHub repository per line. Blank lines and # comments are ignored.
+# Import with: python -m oss_sweep repos import examples/repositories.txt --group examples
+pypa/sampleproject
+# HTTPS and SSH clone addresses work too:
+# https://github.com/OWNER/REPO
+# git@github.com:OWNER/REPO.git
