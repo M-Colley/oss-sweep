@@ -735,6 +735,9 @@ def _parser():
 
 
 def main(argv=None):
+    if sys.version_info < (3, 13):
+        print("OSS Sweep requires Python 3.13 or newer. Select a supported interpreter or activate its virtual environment, then retry.", file=sys.stderr)
+        return 2
     arguments = list(sys.argv[1:] if argv is None else argv)
     parser = _parser()
     if not arguments:

@@ -12,6 +12,21 @@ from oss_sweep.tasks import build_prompt
 
 
 class CLITests(unittest.TestCase):
+    def test_console_entrypoint_rejects_unsupported_python_before_parsing_or_writing(self):
+        unsupported = self.root / "unsupported-runtime"
+        config, state = unsupported / "policy.toml", unsupported / "state"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch("sys.version_info", (3, 12, 0)), redirect_stdout(stdout), redirect_stderr(stderr), patch.object(cli, "_parser") as parser:
+            code = cli.main(["--json", "--config", str(config), "--state-dir", str(state), "init"])
+        self.assertEqual(code, 2)
+        parser.assert_not_called()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("requires Python 3.13 or newer", stderr.getvalue())
+        self.assertIn("Select a supported interpreter or activate its virtual environment", stderr.getvalue())
+        self.assertFalse(config.exists())
+        self.assertFalse(state.exists())
+        self.assertFalse(unsupported.exists())
+
     def test_module_rejects_unsupported_python_before_starting_a_command(self):
         error = io.StringIO()
         with patch("sys.version_info", (3, 12, 0)), redirect_stderr(error), patch.object(cli, "main") as command:
