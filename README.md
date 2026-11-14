@@ -1,5 +1,7 @@
 # OSS Sweep
 
+![OSS Sweep: contribute LLM capacity to open source with human review](assets/social/oss-sweep-linkedin.png)
+
 Contribute local model compute or an API budget to open source maintenance. Try a demo with no account, configuration, network access or inference credits:
 
 ```powershell
