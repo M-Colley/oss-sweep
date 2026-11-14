@@ -14,7 +14,7 @@ from oss_sweep import cli, providers
 class SkillCLITests(unittest.TestCase):
     def test_personal_install_is_discoverable_and_keeps_one_shared_workspace(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             workspace = root / "workspace"
             workspace.mkdir()
             def invoke(*arguments):

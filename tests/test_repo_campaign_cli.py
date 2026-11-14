@@ -65,7 +65,7 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
         self.config = self.root / "policy" / "missing.toml"
         self.state = self.root / "state"
         self.registry = self.root / "lists" / "repositories.json"

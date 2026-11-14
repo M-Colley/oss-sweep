@@ -22,7 +22,7 @@ class SkillInstallTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.base = Path(self.temp.name)
+        self.base = Path(self.temp.name).resolve()
         self.source = self.base / "source"
         (self.source / "scripts").mkdir(parents=True)
         (self.source / "SKILL.md").write_text('---\nname: oss-sweep\ndescription: "Test portable maintenance skill."\n---\n\n# OSS Sweep\n', encoding="utf-8")
