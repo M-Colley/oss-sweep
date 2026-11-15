@@ -32,6 +32,37 @@ python LAUNCHER --json upgrade-libs --group selected --python 3.15
 
 The second command saves tasks without queueing them, which is convenient for current-agent reviews. `--package NAME` narrows declarations; `--allow-major` authorizes proposing major migrations. `--offline` skips registries only, while source reads still contact GitHub. Library targets are candidates until a resolver, installed-wheel tests and appropriate project checks establish compatibility.
 
+## Inventory issues and prepare a focused batch
+
+```text
+python LAUNCHER --json issues OWNER/REPO --all
+python LAUNCHER --json issues OWNER/REPO --from-cache --prepare --max-tasks 20
+```
+
+The first command inventories issues without model calls. The second prepares immutable issue-linked tasks for current-agent review without queueing them. Use their returned task paths with the export/import workflow below. Repository groups and repeated `--exclude` work here too; `--repo-limit` bounds repository selection separately from issue/task counts.
+
+The default inventory is up to 20 open issues per repository. `--all` paginates the repository endpoint beyond the search API's 1,000-result limit, with at most 100 pages per repository per run. Read reported coverage and the next cursor; a page/rate limit or failure is not a complete scan. Resume using the same repository/filter options and `--resume`. Advanced manual cursors are `--start-page` and `--start-offset`.
+
+Select `--state open|closed|all`, repeat `--label` for labels that must all match, or repeat `--issue N` for specific issue numbers. Issue bodies and discussion excerpts are bounded. Preparation includes up to three comments by default; `--comments` accepts at most five, and `--file` can supply relevant source/test paths.
+
+`--from-cache` considers all matching cached records; the live enumeration `--limit` does not truncate them. New cached task preparation re-fetches current issue state/labels, skipping issues that no longer match, and can read source/comments. It is not a fully offline mode.
+
+Repeated `--prepare` batches skip already-prepared host work. `--enqueue` can queue existing prepared-but-not-enqueued tasks without rebuilding them; their earlier issue/source context remains in force. Comment updates do not silently create another job. Inspect that context before relying on it. `--refresh` explicitly regenerates context and pins source again.
+
+The catalog records preparation failures separately and skips them on later batches. To retry one after addressing its cause, use `issues OWNER/REPO --issue N --prepare --refresh`. Refresh can also regenerate existing prepared work; it does not replace old queued snapshots or automatically replay failed inference.
+
+`--max-tasks` is a global preparation batch, defaulting to 20 new or reusable tasks not already enqueued. Already-enqueued work is not automatically replayed. `--out` selects the scan manifest; `--dry-run` saves no manifest/task files and updates neither catalog nor queue. Dry runs can still read GitHub.
+
+For an explicitly chosen configured worker, use `--enqueue` instead of `--prepare`; it implies preparation:
+
+```text
+python LAUNCHER --json issues OWNER/REPO --from-cache --enqueue --max-tasks 20
+python LAUNCHER --json worker --dry-run
+python LAUNCHER --json worker --max-jobs 5
+```
+
+The existing provider policy and weekly ledger govern those model calls. Enumeration is not triage, a proposed fix, or test execution. Check questions, features, blocked work, existing PRs and obsolete reports before investing in a fix. Related PR/upstream checks still use the host's GitHub tools or `gh`; no automatic PR verification or publication is added.
+
 ## Use this agent for the proposal
 
 For each saved task, use its returned path rather than guessing a hash:

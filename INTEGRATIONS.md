@@ -73,6 +73,37 @@ python -m oss_sweep --json export-task .oss-sweep/agent-task.json --out .oss-swe
 
 Use the instruction and import command above. Manual import does not claim or complete the queued item; coordinate that work yourself and avoid running a worker on the same task at the same time. For the simplest external-agent flow, prepare a task without `--enqueue`.
 
+## Scan issues with the current agent
+
+Inventory issues, then save a focused task batch without selecting another model provider:
+
+```text
+python -m oss_sweep --json issues OWNER/REPO --all
+python -m oss_sweep --json issues OWNER/REPO --from-cache --prepare --max-tasks 20
+```
+
+Use each returned task path with the export/import workflow above. For an implementation request, the current agent can instead use an authorized checkout, reproduce the issue and run appropriate checks; the CLI's proposal-only prompt does not replace that authorization. Record actual host-run validation separately from imported reports, which retain `not_run` for checks the CLI did not execute.
+
+The default inventory is up to 20 open issues per repository. `--all` follows repository issue pages beyond 1,000 results, with at most 100 pages per repository in one run. Reuse the same filters with `--resume` when coverage is partial. `--start-page` and `--start-offset` are manual cursor options. Inspect coverage before describing a scan as complete; enumeration is not model review or proof that each issue represents a bug.
+
+The command accepts explicit repositories, saved `--group` selections and repeated `--exclude`, with a separate `--repo-limit` defaulting to 20. Select `--state open|closed|all`, repeat `--label` for an AND filter or repeat `--issue N` for specific numbers. Preparation takes bounded body excerpts and up to three comments by default (`--comments`, maximum five); `--file` adds relevant source/test paths.
+
+`--from-cache` considers all matching cached records; `--limit` applies to live enumeration, not this cached batch. New task preparation re-fetches current issue state/labels and skips issues that no longer match. Source/comments can still require GitHub reads.
+
+Repeated `--prepare` batches skip already-prepared host work; `--enqueue` can reuse prepared tasks not yet enqueued. Reused tasks retain their earlier issue/source snapshot. Preparation failures are stored separately and skipped on subsequent batches. Retry a failed preparation deliberately with `issues OWNER/REPO --issue N --prepare --refresh`. Refresh also explicitly regenerates prepared context and pins source again; ordinary comment changes do not create another job automatically.
+
+`--max-tasks` bounds new or reusable tasks not already enqueued across the invocation, defaulting to 20. `--out` selects the scan manifest. `--dry-run` saves no manifest/tasks and updates neither catalog nor queue. Larger public scans can use the optional `GITHUB_TOKEN`, subject to GitHub rate limits. Questions, feature requests, blocked work and existing fixes still need triage; related PR/upstream verification remains a host-agent action.
+
+If the user chooses the configured worker, replace `--prepare` with `--enqueue`, which implies preparation:
+
+```text
+python -m oss_sweep issues OWNER/REPO --from-cache --enqueue --max-tasks 20
+python -m oss_sweep worker --dry-run
+python -m oss_sweep worker --max-jobs 5
+```
+
+Those worker calls require initialized provider/budget policy and use its existing weekly ledger. Scanning/preparation makes no model calls, applies no patches, runs no project tests and publishes no issues, comments or PRs.
+
 ## Repository groups and upgrade campaigns
 
 Use named groups to keep repository selection separate from model choice. A host agent can maintain the list, prepare a campaign, and present the resulting task IDs for review:

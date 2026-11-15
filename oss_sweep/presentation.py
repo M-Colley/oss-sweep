@@ -382,6 +382,41 @@ def render(data: dict) -> str:
         lines += _repository_rows(repositories)
         lines += _path(data, "registry", "Repository list")
         lines.append(_next(data, _CLI + " repos list"))
+    elif status in ("issues_scanned", "issues_prepared"):
+        lines = ["GitHub issue inventory" + (" and task preparation" if status == "issues_prepared" else "") + ". Zero model calls."]
+        lines.append(f"Issues read: {_number(data.get('issues_seen', 0))}; task(s) in this batch: {len(data.get('tasks', []))}.")
+        if data.get("deferred_issues"):
+            lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
+        for scan in data.get("repositories", []):
+            lines.append(_text(scan.get("repository")) + f": {_number(scan.get('returned', 0))} issue(s); " +
+                         ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
+            lines.append("  Coverage: " + _text(scan.get("coverage", ""), 1000))
+            for issue in scan.get("issues", [])[:5]:
+                lines.append("  #" + _number(issue.get("number")) + " " + _text(issue.get("title"), 160))
+            if len(scan.get("issues", [])) > 5:
+                lines.append("  Additional issue titles and URLs are in the manifest or --json output.")
+            if scan.get("resume_command"):
+                lines.append("  Resume: " + _text(scan["resume_command"], 2000))
+        for item in data.get("tasks", [])[:_LIST_LIMIT]:
+            lines.append(_text(item.get("repository")) + " #" + _number(item.get("issue")) +
+                         (" | reused task " if item.get("reused") else " | task ") + _text(item.get("task_id")))
+            lines += _path(item, "task", "  Task file")
+            if not item.get("comments_complete"):
+                lines.append("  Discussion context is partial; read the remaining comments before a handoff.")
+        if len(data.get("tasks", [])) > _LIST_LIMIT:
+            lines.append("Additional task paths are in the manifest and --json output.")
+        if data.get("skipped"):
+            lines.append(f"Reused/skipped existing or out-of-scope work: {len(data['skipped'])}; details are in the manifest or --json output.")
+        for failure in data.get("failures", [])[:_LIST_LIMIT]:
+            lines.append("Could not prepare/read " + _text(failure.get("repository")) +
+                         (" #" + _number(failure["issue"]) if "issue" in failure else "") + ": " + _text(failure.get("error")))
+        if data.get("dry_run"):
+            lines.append("Preview only; catalog, task files, manifest and queue were not changed.")
+        elif data.get("queued"):
+            lines.append("Tasks are in the local worker queue; inference remains subject to its weekly budget.")
+        lines += _path(data, "catalog", "Issue catalog") + _path(data, "manifest", "Scan manifest")
+        lines.append("Enumeration is not model review. No patch was applied, project tests run or GitHub contribution published.")
+        lines.append(_next(data, _CLI + " issues --help"))
     elif status in ("campaign_prepared", "upgrade_prepared"):
         lines = _campaign_lines(data)
     elif isinstance(data.get("repositories"), list):

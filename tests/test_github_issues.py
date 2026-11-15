@@ -1,0 +1,276 @@
+"""Read-only issue enumeration, lossless cursors, and bounded context tests."""
+
+import io
+import json
+import unittest
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
+
+from oss_sweep.github import GitHubClient, GitHubError
+
+
+REPOSITORY = "owner/example"
+STAMP = "2026-11-15T10:20:30Z"
+METADATA = {"full_name": REPOSITORY, "private": False, "archived": False, "disabled": False, "fork": False}
+
+
+def issue(identity, **overrides):
+    result = {"number": identity, "title": f"Issue {identity}", "body": "Reproduction details\n",
+              "html_url": f"https://github.com/{REPOSITORY}/issues/{identity}",
+              "state": "open", "labels": [{"name": "bug"}], "comments": 0,
+              "created_at": STAMP, "updated_at": STAMP}
+    result.update(overrides)
+    return result
+
+
+def comment(identity, number=7, **overrides):
+    result = {"id": identity, "html_url": f"https://github.com/{REPOSITORY}/issues/{number}#issuecomment-{identity}",
+              "body": f"Discussion {identity}", "updated_at": STAMP}
+    result.update(overrides)
+    return result
+
+
+class FakeResponse(io.BytesIO):
+    status = 200
+
+
+class GitHubIssuesTests(unittest.TestCase):
+    def client(self, pages):
+        client = GitHubClient()
+        client.get = Mock(return_value=dict(METADATA))
+        client.get_list = Mock(side_effect=pages)
+        return client
+
+    def test_list_transport_accepts_arrays_while_get_stays_object_only(self):
+        client = GitHubClient()
+        client._opener = Mock()
+        client._opener.open.return_value = FakeResponse(b'[{"number":1}]')
+        self.assertEqual(client.get_list("/repos/owner/example/issues"), [{"number": 1}])
+        request = client._opener.open.call_args.args[0]
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(request.full_url, "https://api.github.com/repos/owner/example/issues")
+        for method, payload in ((client.get, b"[]"), (client.get_list, b"{}")):
+            client._opener.open.return_value = FakeResponse(payload)
+            with self.assertRaises(GitHubError):
+                method("/repos/owner/example/issues")
+
+    def test_issue_array_transport_retains_size_bounds_and_redacts_failures(self):
+        client = GitHubClient()
+        client._opener = Mock()
+        errors = [HTTPError("https://secret.example", 403, "secret-key", {}, None), URLError("secret-key")]
+        for error in errors:
+            client._opener.open.side_effect = error
+            with self.assertRaises(GitHubError) as caught:
+                client.get_list("/repos/owner/example/issues")
+            self.assertNotIn("secret", str(caught.exception))
+        client._opener.open.side_effect = None
+        for payload in (b"{invalid", b"\xff", b"[" * 10000 + b"0" + b"]" * 10000):
+            client._opener.open.return_value = FakeResponse(payload)
+            with self.assertRaises(GitHubError):
+                client.get_list("/repos/owner/example/issues")
+        with patch("oss_sweep.github.MAX_RESPONSE_BYTES", 10):
+            client._opener.open.return_value = FakeResponse(b"x" * 11)
+            with self.assertRaises(GitHubError):
+                client.get_list("/repos/owner/example/issues")
+
+    def test_all_issue_enumeration_passes_one_thousand_without_search(self):
+        records = [issue(number) for number in range(1, 1106)]
+        client = self.client([records[offset:offset + 100] for offset in range(0, len(records), 100)])
+        result = client.issues(REPOSITORY, state="all", labels=("bug", "help wanted"), limit=None)
+        self.assertEqual(result["returned"], 1105)
+        self.assertEqual(result["scanned"], 1105)
+        self.assertEqual(result["pages"], 12)
+        self.assertTrue(result["complete"])
+        self.assertIsNone(result["next_page"])
+        self.assertEqual([entry["number"] for entry in result["issues"]], list(range(1, 1106)))
+        for call in client.get_list.call_args_list:
+            self.assertEqual(call.args[0], "/repos/owner/example/issues")
+            self.assertEqual(call.args[1]["per_page"], 100)
+            self.assertEqual(call.args[1]["sort"], "created")
+            self.assertEqual(call.args[1]["direction"], "asc")
+            self.assertEqual(call.args[1]["labels"], "bug,help wanted")
+            self.assertEqual(call.args[1]["state"], "all")
+
+    def test_exact_limits_resume_at_raw_offsets_including_skipped_pull_requests(self):
+        first = [{"pull_request": {}, "number": 999}] + [issue(number) for number in range(1, 100)]
+        second = [issue(number) for number in range(100, 106)]
+        client = self.client([])
+        client.get_list.side_effect = lambda path, params: first if params["page"] == 1 else second
+        checkpoints = []
+        one = client.issues(REPOSITORY, limit=50, on_page=lambda batch, checkpoint: checkpoints.append((batch, checkpoint)))
+        self.assertEqual((one["returned"], one["scanned"], one["next_page"], one["next_offset"]), (50, 51, 1, 51))
+        self.assertFalse(one["complete"])
+        self.assertEqual(checkpoints[0][1], {"next_page": 1, "next_offset": 51, "complete": False})
+        two = client.issues(REPOSITORY, limit=50, start_page=one["next_page"], start_offset=one["next_offset"])
+        self.assertEqual((two["returned"], two["next_page"], two["next_offset"]), (50, 2, 1))
+        three = client.issues(REPOSITORY, limit=None, start_page=two["next_page"], start_offset=two["next_offset"])
+        self.assertTrue(three["complete"])
+        self.assertEqual([entry["number"] for segment in (one, two, three) for entry in segment["issues"]], list(range(1, 106)))
+
+    def test_full_page_boundary_requires_exhaustion_and_page_caps_have_valid_resume(self):
+        client = self.client([[issue(number) for number in range(1, 101)], []])
+        first = client.issues(REPOSITORY, limit=100)
+        self.assertFalse(first["complete"])
+        self.assertEqual((first["next_page"], first["next_offset"]), (2, 0))
+        terminal = client.issues(REPOSITORY, limit=None, start_page=2)
+        self.assertTrue(terminal["complete"])
+        self.assertEqual(terminal["returned"], 0)
+        client = self.client([[issue(number) for number in range(1, 101)],
+                              [issue(number) for number in range(101, 201)]])
+        capped = client.issues(REPOSITORY, limit=None, max_pages=2)
+        self.assertFalse(capped["complete"])
+        self.assertEqual(capped["returned"], 200)
+        self.assertEqual((capped["next_page"], capped["next_offset"]), (3, 0))
+        self.assertEqual(client.get_list.call_count, 2)
+
+    def test_each_page_checkpoint_survives_a_caller_interruption(self):
+        client = self.client([[issue(number) for number in range(1, 101)]])
+        persisted = []
+        def checkpoint(batch, cursor):
+            persisted.append(([entry["number"] for entry in batch], cursor))
+            raise KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            client.issues(REPOSITORY, limit=None, on_page=checkpoint)
+        self.assertEqual(len(persisted[0][0]), 100)
+        self.assertEqual(persisted[0][1], {"next_page": 2, "next_offset": 0, "complete": False})
+        self.assertEqual(client.get_list.call_count, 1)
+
+    def test_later_page_failures_preserve_collected_items_and_safe_backoff(self):
+        safe_error = "GitHub returned HTTP 429; retry after 30 seconds; rate reset Unix time 12345; no retry was made"
+        client = self.client([[issue(number) for number in range(1, 101)], GitHubError(safe_error)])
+        result = client.issues(REPOSITORY, limit=None)
+        self.assertEqual(result["returned"], 100)
+        self.assertFalse(result["complete"])
+        self.assertEqual((result["next_page"], result["next_offset"]), (2, 0))
+        self.assertIn("retry after 30 seconds", result["error"])
+        client = self.client([[issue(number) for number in range(1, 101)], GitHubError("secret-provider-detail")])
+        self.assertNotIn("secret", client.issues(REPOSITORY, limit=None)["error"])
+        client = self.client([GitHubError("secret-provider-detail")])
+        with self.assertRaises(GitHubError) as caught:
+            client.issues(REPOSITORY, limit=None)
+        self.assertNotIn("secret", str(caught.exception))
+
+    def test_malformed_later_entry_preserves_valid_prefix_and_checkpoint(self):
+        client = self.client([[issue(1), None]])
+        checkpoints = []
+        result = client.issues(REPOSITORY, limit=None, on_page=lambda batch, cursor: checkpoints.append((batch, cursor)))
+        self.assertEqual(result["returned"], 1)
+        self.assertEqual((result["next_page"], result["next_offset"]), (1, 1))
+        self.assertFalse(result["complete"])
+        self.assertIn("error", result)
+        self.assertEqual(checkpoints[0][1]["next_offset"], 1)
+
+    def test_issue_fields_are_bounded_and_raw_metadata_is_not_exposed(self):
+        raw = issue(1, body="x" * 6001, title="t" * 257,
+                    labels=[{"name": "l" * 101}] + [{"name": str(index)} for index in range(30)],
+                    comments=12, user={"access_token": "secret-extra-field"})
+        result = self.client([[raw]]).issues(REPOSITORY)["issues"][0]
+        self.assertEqual(len(result["body"]), 6000)
+        self.assertEqual(len(result["title"]), 256)
+        self.assertEqual(len(result["labels"]), 30)
+        self.assertTrue(all(len(label) <= 100 for label in result["labels"]))
+        self.assertTrue(result["body_truncated"])
+        self.assertTrue(result["title_truncated"])
+        self.assertTrue(result["labels_truncated"])
+        self.assertEqual(result["comments_total"], 12)
+        self.assertNotIn("comments", result)
+        self.assertNotIn("secret-extra-field", json.dumps(result))
+
+    def test_invalid_arguments_fail_before_repository_or_issue_requests(self):
+        cases = [{"state": "anything"}, {"labels": "bug"}, {"labels": ["a,b"]}, {"labels": ["bad\nlabel"]},
+                 {"labels": ["\ud800"]}, {"limit": 0}, {"limit": True}, {"limit": 10001},
+                 {"start_page": 0}, {"start_offset": 100}, {"max_pages": 101}, {"max_pages": False}, {"on_page": "not callable"}]
+        for arguments in cases:
+            client = self.client([])
+            with self.subTest(arguments=list(arguments)), self.assertRaises(ValueError):
+                client.issues(REPOSITORY, **arguments)
+            client.get.assert_not_called()
+            client.get_list.assert_not_called()
+
+    def test_visibility_and_repository_identity_are_checked_before_issue_reads(self):
+        for overrides in ({"private": True}, {"archived": True}, {"disabled": True},
+                          {"private": "false"}, {"full_name": "someone/else"}):
+            client = self.client([])
+            client.get.return_value = {**METADATA, **overrides}
+            with self.subTest(overrides=overrides), self.assertRaises(GitHubError):
+                client.issues(REPOSITORY)
+            client.get_list.assert_not_called()
+        client = self.client([])
+        client.get.return_value = {}
+        with self.assertRaises(GitHubError):
+            client.issues(REPOSITORY)
+
+    def test_malformed_issue_urls_types_and_timestamps_do_not_escape_normalization(self):
+        cases = [{"html_url": "https://evil.test/issues/1"}, {"html_url": "https://github.com/other/repo/issues/1"},
+                 {"comments": True}, {"number": False}, {"state": "unknown"}, {"body": []},
+                 {"title": "\0private"}, {"updated_at": "2026-99-01T00:00:00Z"}, {"labels": [None]}]
+        for overrides in cases:
+            with self.subTest(fields=list(overrides)), self.assertRaises(GitHubError):
+                self.client([[issue(1, **overrides)]]).issues(REPOSITORY)
+        with self.assertRaises(GitHubError):
+            self.client([[None]]).issues(REPOSITORY)
+
+    def test_duplicates_are_removed_without_losing_raw_scan_progress(self):
+        client = self.client([[issue(number) for number in range(1, 101)], [issue(1), issue(101)]])
+        result = client.issues(REPOSITORY, limit=None)
+        self.assertEqual(result["returned"], 101)
+        self.assertEqual(result["scanned"], 102)
+        self.assertTrue(result["complete"])
+
+    def test_one_issue_uses_exact_number_and_rejects_pull_request_or_mismatched_response(self):
+        client = GitHubClient()
+        client.get = Mock(side_effect=[METADATA, issue(7, state="closed")])
+        result = client.issue(REPOSITORY, 7)
+        self.assertEqual(result["number"], 7)
+        self.assertEqual(result["state"], "closed")
+        self.assertEqual(client.get.call_args.args[0], "/repos/owner/example/issues/7")
+        for raw in (issue(8), issue(7, pull_request={})):
+            client.get = Mock(side_effect=[METADATA, raw])
+            with self.assertRaises(GitHubError):
+                client.issue(REPOSITORY, 7)
+        client.get = Mock()
+        with self.assertRaises(ValueError):
+            client.issue(REPOSITORY, True)
+        client.get.assert_not_called()
+
+    def test_comments_are_an_earliest_bounded_sample_with_count_and_truncation_checks(self):
+        client = GitHubClient()
+        client.get = Mock(side_effect=[METADATA, issue(7, comments=20)])
+        client.get_list = Mock(return_value=[comment(identity) for identity in range(1, 7)])
+        sampled = client.issue_comments(REPOSITORY, 7)
+        self.assertEqual(sampled["returned"], 5)
+        self.assertFalse(sampled["complete"])
+        self.assertEqual(sampled["sample"], "earliest")
+        self.assertEqual(client.get_list.call_args.args[1], {"per_page": 6, "page": 1})
+        client.get = Mock(return_value=METADATA)
+        client.get_list = Mock(return_value=[comment(1), comment(2)])
+        complete = client.issue_comments(REPOSITORY, 7, comments_total=2)
+        self.assertTrue(complete["complete"])
+        self.assertEqual(set(complete["comments"][0]), {"url", "body", "updated_at", "body_truncated"})
+        client.get_list = Mock(return_value=[comment(1, body="x" * 1501)])
+        truncated = client.issue_comments(REPOSITORY, 7, comments_total=1)
+        self.assertEqual(len(truncated["comments"][0]["body"]), 1500)
+        self.assertTrue(truncated["comments"][0]["body_truncated"])
+        self.assertFalse(truncated["complete"])
+        client.get_list.reset_mock()
+        self.assertTrue(client.issue_comments(REPOSITORY, 7, limit=0, comments_total=0)["complete"])
+        client.get_list.assert_not_called()
+
+    def test_comments_reject_unsafe_urls_and_bad_types_before_exposing_context(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=METADATA)
+        for raw in (comment(1, html_url="https://github.com/owner/example/issues/8#issuecomment-1"),
+                    comment(1, html_url="https://evil.test/secret"), comment(True), comment(1, body=False),
+                    comment(1, updated_at=None)):
+            client.get_list = Mock(return_value=[raw])
+            with self.assertRaises(GitHubError):
+                client.issue_comments(REPOSITORY, 7, comments_total=1)
+        client.get = Mock()
+        for limit in (-1, True, 101):
+            with self.assertRaises(ValueError):
+                client.issue_comments(REPOSITORY, 7, limit)
+        client.get.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

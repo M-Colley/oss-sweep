@@ -1,6 +1,6 @@
 ---
 name: oss-sweep
-description: Review selected open source repositories for bugs, performance, dependency upgrades and compatibility using OSS Sweep. Use when selecting repositories or running an OSS Sweep maintenance campaign, including issue triage, focused fixes and pull requests supported by actual validation.
+description: Review selected open source repositories and GitHub issues for bugs, performance, dependency upgrades and compatibility using OSS Sweep. Use for repository selection, issue inventories and maintenance campaigns with focused fixes and pull requests supported by actual validation.
 ---
 
 # OSS Sweep
@@ -15,11 +15,15 @@ Turn a scoped maintenance request into a useful, independently reviewable contri
 
 Resolve `scripts/oss_sweep.py` from this skill's directory to an absolute launcher path. It selects the installed/source CLI and a stable workspace, keeping repository lists and budgets shared across agent sessions. Use `--workspace` only when the user intentionally chooses another profile. For setup, repository selection, task preparation and result exchange, read [references/workflows.md](references/workflows.md).
 
-Use connected GitHub tools or `gh`, when available, to read current issues, linked discussions, open PRs and checks. OSS Sweep's source snapshots do not automatically retrieve or triage every GitHub issue. Reuse an existing task or checkout when it already establishes the scope; avoid rediscovery for a narrow request.
+Use `issues` for bounded or resumable GitHub issue inventories and issue-linked task preparation; read the issue workflow in [references/workflows.md](references/workflows.md) when that mode applies. Enumeration makes no model calls. Inspect its coverage, truncation and cursor before claiming that all matching issues were collected. Preparing a bounded task batch does not mean every enumerated issue was reviewed.
+
+Use connected GitHub tools or `gh`, when available, for current related PRs, upstream work, full discussions and checks. The CLI does not automatically verify every related PR or upstream blocker. Reuse prepared issue tasks and existing checkouts; choose `--refresh` deliberately rather than regenerating work merely because comments changed.
 
 ## Investigation and implementation
 
 Establish the affected repository, branch/version, concrete failure or performance problem, and acceptance evidence. Check the target project's contribution instructions and relevant existing/upstream work before creating a competing fix. Distinguish actionable work from blocked, already addressed or expert-dependent work.
+
+Issue inventories also contain questions and feature requests. Triage their actual intent and current applicability; an issue number is not proof of a bug. Keep blocked or already-covered work visible and return an empty diff with the evidence gap when a supported fix cannot be established.
 
 Keep each change cohesive. Preserve supported behavior and runtime/platform constraints unless the requested migration changes them. Reuse the project's architecture, dependencies and test fixtures. Add a regression only when it protects a distinct behavior; avoid duplicate tests, brittle implementation assertions, new frameworks and unrelated refactoring.
 

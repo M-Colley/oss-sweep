@@ -12,6 +12,7 @@ The initial scope is a Python 3.13+ CLI using the standard library:
 | --- | --- |
 | Discover public repositories through explicit GitHub queries | Shared campaign registry and dependency-aware discovery |
 | Save/share repository groups and prepare bounded multi-repository campaigns | Maintainer enrollment and shared campaign ownership |
+| Inventory GitHub issues with resumable coverage and prepare issue-linked tasks | Independently verified issue triage and upstream PR/dependency analysis |
 | Prepare bounded source snapshots pinned to a commit | Sandboxed checkout, build, and test workers |
 | Inventory dependency declarations and attach bounded public PyPI/npm release metadata | Constraint resolution, generated lockfiles and validated migrations |
 | Persist immutable task snapshots and claim them through a local worker | Shared scheduling across contributor installations |
@@ -20,7 +21,7 @@ The initial scope is a Python 3.13+ CLI using the standard library:
 | Account for weekly tokens, USD, and jobs in local SQLite | Coordinator leases, contributor identities, and verifiable result exchange |
 | Leave upstream repositories unchanged | Maintainer-authorized draft PR submission |
 
-The local usability milestone provides a one-command offline demo, saved repository groups, guided provider/budget configuration, a non-inference `doctor`, readable output, explicit JSON output, multi-repository preparation, dependency-upgrade planning, task exchange and bounded single-task or batch workers. Source planning and task exchange can run before initialization with default source limits. Model-backed workers require local provider/budget policy. The default worker processes one task; watching for new work is explicit and bounded.
+The local usability milestone provides a one-command offline demo, saved repository groups, guided provider/budget configuration, a non-inference `doctor`, readable output, explicit JSON output, multi-repository preparation, resumable issue inventories, dependency-upgrade planning, task exchange and bounded single-task or batch workers. Source planning and task exchange can run before initialization with default source limits. Model-backed workers require local provider/budget policy. The default worker processes one task; watching for new work is explicit and bounded.
 
 The tool itself has no third-party runtime dependencies. Selected projects retain their own package managers, libraries, Editor requirements and validation environments. Static hints and registry candidates are leads for investigation; they do not establish a bug, compatible dependency set, absent wheel or successful engine upgrade. The local scope excludes repository command execution, automatic patch application, OAuth, upstream mutations and a hosted coordinator.
 
@@ -30,6 +31,8 @@ The tool itself has no third-party runtime dependencies. Selected projects retai
 Contributor policy + saved repository groups + discovery queries
                  |
          Repository candidates
+                 |
+       Optional issue inventory + coverage checkpoint
                  |
        Commit-pinned task package + bounded release evidence
                  |
@@ -44,7 +47,7 @@ Contributor policy + saved repository groups + discovery queries
      Future sandbox validation -> human review -> authorized draft PR
 ```
 
-Each task should carry repository identity, commit SHA, campaign and target versions, selected source paths and hashes, omitted-file information, acceptance criteria, and a schema version. Results should retain the task identity, model/provider, usage, patch, uncertainty, and validation evidence. Truncated context must remain visible so a reviewer can judge coverage.
+Each task should carry repository identity, commit SHA, campaign and target versions, selected source paths and hashes, omitted-file information, acceptance criteria, and a schema version. Issue-linked tasks also preserve bounded issue/discussion context and its coverage. Results should retain the task identity, model/provider, usage, patch, uncertainty, and validation evidence. Truncated context must remain visible so a reviewer can judge coverage.
 
 Repository files, issues, and model output are untrusted input. They cannot expand the worker's permissions, change its budget, select credentials, or authorize publication. A coordinator should distribute task descriptions and evidence, while each volunteer authorizes and runs inference locally. Account credentials must remain outside task packages and model prompts.
 
@@ -73,6 +76,24 @@ Discovery combines explicit repositories with user-selected topics/languages; pa
 For shared campaigns, use verified maintainer enrollment with accepted task types, target versions, AI-contribution policy, and submission limits. Provide pause and withdrawal controls. Public discovery alone should not authorize automated issue or PR submission. Read contribution guidelines and templates before proposing a contribution; GitHub recognizes guidelines in `.github`, the repository root, and `docs`. [Contributor guidelines](https://docs.github.com/en/communities/setting-up-your-project-for-healthy-contributions/setting-guidelines-for-repository-contributors)
 
 To serve smaller projects, ranking should balance maintainer requests, demonstrated failures, downstream usefulness, waiting time, and feasibility within donated resources. Cap each project's share and reserve capacity for small or first-time enrolled projects. Let contributors select ecosystems or projects. Publish ranking factors and outcomes; stars and raw token consumption should not determine priority or credit.
+
+## Issue inventories and task preparation
+
+`issues` separates issue enumeration from task preparation and model review. Explicit repository arguments, saved groups and exclusions use a separate `--repo-limit`, defaulting to 20. The default inventory selects up to 20 open issues per repository. `--state` selects open, closed or all; repeated labels are an AND filter, and repeated issue numbers provide targeted selection.
+
+Repository issue pagination excludes PR records and can enumerate beyond the search API's 1,000-result cap. `--all` requests additional pages, bounded by `--max-pages` up to 100 per repository per run. The manifest reports coverage, truncation and a resume cursor. A page cap, rate limit or interrupted request is partial coverage; it does not establish that all matching issues were seen. GitHub's live paginated list is not a transactional point-in-time snapshot.
+
+A separate SQLite catalog under the selected state directory checkpoints each page and records normalized issue inventory. Resume applies saved matching filters and the next cursor; manual page/offset cursors are available. Per-page checkpoints keep completed work available after a later failure. `--from-cache` considers all matching stored records, without applying the live enumeration limit. New cached task preparation re-fetches current issue state/labels and skips records that no longer match; source/comments can still require HTTP requests.
+
+`--prepare` produces immutable task JSON; `--enqueue` implies preparation and uses the existing queue. `--max-tasks` defaults to a global batch of 20 new or reusable tasks not already enqueued. Issue bodies are bounded, and preparation includes at most three comments by default, configurable up to five. Explicit source/test paths can supplement context. Truncation and incomplete discussion coverage remain part of the task rather than silently implying full review.
+
+The catalog maps the stable logical repository/issue identity to its prior prepared task. Repeated host-preparation batches skip existing prepared work, while enqueue batches can reuse prepared tasks not yet enqueued. Updated comments do not automatically generate another model job. Reused tasks retain their original context. `--refresh` explicitly regenerates issue context and pins source again; existing queued snapshots remain immutable. Task content hashes identify the concrete context/source revision, while the logical mapping controls reuse across scans.
+
+Preparation failures are recorded separately and skipped in subsequent batches, allowing later issues to advance. A deliberate `--refresh --issue N` preparation retries a selected failure and can also regenerate existing prepared work. This preparation ledger is separate from inference failure states and the worker's spending reservations.
+
+`--out` chooses a scan manifest. A dry run can read evidence but saves no manifest/tasks and updates neither catalog nor queue. Enumeration and preparation make no model calls or budget reservations. Configured workers later use normal weekly admission and accounting; host-agent review remains outside that ledger.
+
+An issue may be a question, feature request, duplicate, blocked report or already-addressed problem. The CLI does not automatically verify every related PR or upstream dependency, and listing an issue does not prove a fix is needed. Host-agent triage checks current related work before implementation/publication. Insufficient evidence warrants an empty diff with a clear gap. The native CLI applies no patches, executes no project tests and posts no PRs; an authorized host-agent implementation can run actual project checks separately.
 
 ## Dependency-upgrade planning
 

@@ -72,6 +72,42 @@ python -m oss_sweep discover --query 'language:Python topic:python-library stars
 
 `discover --group NAME` saves its results; `--save` without a group uses `default`. Search coverage is reported, since GitHub cannot return every matching repository through one query.
 
+## Scan issues and prepare fixes
+
+Inventory a repository's issues, then prepare a bounded batch for a configured worker:
+
+```powershell
+python -m oss_sweep issues OWNER/REPO --all
+python -m oss_sweep issues OWNER/REPO --from-cache --enqueue --max-tasks 20
+python -m oss_sweep worker --dry-run
+python -m oss_sweep worker --max-jobs 5
+```
+
+The first two commands make no model calls. The worker commands require the provider/budget setup described below. To use your current Codex, Claude Code or Antigravity agent instead, choose `--prepare` without `--enqueue`, then export the returned task paths using [the agent workflow](INTEGRATIONS.md). No inference configuration is needed for inventory or preparation.
+
+By default, `issues` inventories up to 20 open issues per repository. `--all` paginates the repository API beyond the search API's 1,000-result limit, with at most 100 pages per repository per run. Coverage, truncation and resume cursors remain visible. This enumerates matching issues; it does not mean an LLM has reviewed or fixed them all.
+
+Use saved selections, combine groups or narrow the issue filters:
+
+```powershell
+python -m oss_sweep issues --group my-libraries --exclude OWNER/REPO --repo-limit 20 --all
+python -m oss_sweep issues OWNER/REPO --state open --label bug --label packaging --prepare --max-tasks 5
+```
+
+`--repo-limit` caps selected repositories separately from task counts. `--state` accepts `open`, `closed` or `all`; repeated `--label` filters require all labels to match. Repeat `--issue N` to select issue numbers directly. Issue bodies and comments are bounded; preparation includes up to three comments by default, configurable with `--comments` up to five. Add `--file path/to/source.py` and `--file tests/test_source.py` when relevant context is missing.
+
+Pages are checkpointed in a local SQLite catalog under the selected state directory. When coverage is partial, repeat the command with its same selection/filter options and `--resume`. Manual cursors use `--start-page` (default 1) and `--start-offset` (default 0). `--max-pages` can lower the per-run bound, up to 100. Rate limits or interrupted scans leave explicit partial coverage instead of claiming completion. `GITHUB_TOKEN` is optional for public reads and useful for larger scans within GitHub's rate limits.
+
+`--from-cache` considers all matching local issue records without enumeration HTTP calls; the live scan's `--limit` does not truncate this cached preparation. New task preparation re-fetches current issue state/labels and can read comments/source, skipping issues that no longer match. This is not a fully offline preparation mode.
+
+Repeated `--prepare` batches skip previously prepared issues, advancing to later work. `--enqueue` can reuse and queue prepared tasks that have not yet been enqueued without rebuilding their source context. Such tasks keep their original issue/source snapshot; a comment update does not automatically create another job. Use `--refresh` explicitly to regenerate context and pin source again.
+
+Preparation failures are recorded separately and skipped in later batches, so one unresolved failure cannot keep other issues out of the batch. Retry deliberately with `issues OWNER/REPO --issue N --prepare --refresh`, replacing `N` with the affected issue number. The same refresh flag regenerates previously prepared work; older queued snapshots remain unchanged.
+
+`--max-tasks` defaults to 20 across the entire invocation and bounds new or reusable tasks not already enqueued. `--enqueue` implies preparation; previously queued work is not automatically replayed. `--out PATH` selects the scan manifest, with coverage and prepared task paths. `--dry-run` saves no manifest/task files and updates neither issue catalog nor queue, while still allowing evidence reads.
+
+Issue lists include questions, feature requests, blocked work and reports already addressed elsewhere. Related PRs and upstream dependencies still need host-agent triage; the CLI does not verify all PRs automatically. If context or evidence is insufficient, return an empty diff and explain the gap. The CLI does not apply fixes, execute project tests or post PRs. When requested, the host agent can implement a focused fix in an authorized checkout and run actual project checks before preparing a contribution.
+
 ## Plan library upgrades
 
 Prepare dependency work for a group and inspect it before generating proposals:
@@ -132,6 +168,7 @@ Add `--file path/to/source.py` and `--file tests/test_source.py` when they estab
 
 - Bounded GitHub repository search with explicit relevance queries and visible search coverage.
 - Shareable repository lists, named groups, URL/file imports and saved discovery results.
+- Resumable GitHub issue inventories, bounded issue/comment context and issue-linked task batches.
 - Commit-pinned source bundles with content hashes, context limits and deterministic task IDs.
 - Dependency-upgrade planning with static Python/Node/Unity inventory and bounded PyPI/npm release candidates.
 - Bug-fix, performance, Python-wheel and Unity-upgrade task types with static investigation hints.
