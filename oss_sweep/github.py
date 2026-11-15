@@ -164,6 +164,15 @@ class GitHubClient:
             result = json.loads(data)
         except (ValueError, UnicodeError, RecursionError):
             raise GitHubError("GitHub returned invalid JSON") from None
+        # Decoder recursion behavior differs across supported Python versions.
+        # Bound container depth explicitly rather than depending on that limit.
+        pending = [(result, 0)]
+        while pending:
+            value, depth = pending.pop()
+            if depth >= 64:
+                raise GitHubError("GitHub response exceeded the JSON nesting limit")
+            children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
+            pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
         return result
 
     def get(self, path: str, params: dict | None = None) -> dict:
