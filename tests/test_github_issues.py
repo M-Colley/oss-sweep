@@ -41,6 +41,45 @@ class GitHubIssuesTests(unittest.TestCase):
         client.get_list = Mock(side_effect=pages)
         return client
 
+    def test_open_closing_pull_request_uses_a_bounded_read_only_query(self):
+        client = GitHubClient()
+        client._opener = Mock()
+        url = "https://github.com/owner/another/pull/19"
+        nodes = [{"number": 19, "state": "OPEN", "url": url,
+                  "repository": {"nameWithOwner": "owner/another", "isPrivate": False}}]
+        response = {"data": {"repository": {"isPrivate": False, "isArchived": False, "isDisabled": False,
+                    "issue": {"url": f"https://github.com/{REPOSITORY}/issues/7",
+                              "closedByPullRequestsReferences": {"nodes": nodes}}}}}
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "test-token"}):
+            client._opener.open.return_value = FakeResponse(json.dumps(response).encode())
+            self.assertEqual(client.open_closing_pull_request(REPOSITORY, 7), url)
+            request = client._opener.open.call_args.args[0]
+            payload = json.loads(request.data)
+            self.assertEqual(request.get_method(), "POST")
+            self.assertEqual(request.full_url, "https://api.github.com/graphql")
+            self.assertEqual(payload["variables"], {"owner": "owner", "name": "example", "number": 7})
+            self.assertIn("first: 1, includeClosedPrs: false", payload["query"])
+            nodes[0]["repository"]["isPrivate"] = True
+            client._opener.open.return_value = FakeResponse(json.dumps(response).encode())
+            with self.assertRaises(GitHubError):
+                client.open_closing_pull_request(REPOSITORY, 7)
+            nodes.clear()
+            client._opener.open.return_value = FakeResponse(json.dumps(response).encode())
+            self.assertIsNone(client.open_closing_pull_request(REPOSITORY, 7))
+
+    def test_open_closing_pull_request_rejects_incomplete_responses_and_requires_a_token(self):
+        client = GitHubClient()
+        client._opener = Mock()
+        with patch.dict("os.environ", clear=True):
+            with self.assertRaisesRegex(GitHubError, "GITHUB_TOKEN"):
+                client.open_closing_pull_request(REPOSITORY, 7)
+        client._opener.open.assert_not_called()
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "test-token"}):
+            client._opener.open.return_value = FakeResponse(b'{"data": null, "errors": [{"message": "private detail"}]}')
+            with self.assertRaises(GitHubError) as caught:
+                client.open_closing_pull_request(REPOSITORY, 7)
+        self.assertNotIn("private detail", str(caught.exception))
+
     def test_list_transport_accepts_arrays_while_get_stays_object_only(self):
         client = GitHubClient()
         client._opener = Mock()

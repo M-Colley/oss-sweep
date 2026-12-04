@@ -1,4 +1,4 @@
-"""Bounded, read-only GitHub REST access. Never executes repository contents."""
+"""Bounded, read-only GitHub access. Never executes repository contents."""
 
 import base64
 from datetime import datetime
@@ -13,6 +13,27 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 ISSUE_PAGE_SIZE = 100
 MAX_ISSUE_PAGES = 100
+
+_OPEN_CLOSING_PR_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    isPrivate
+    isArchived
+    isDisabled
+    issue(number: $number) {
+      url
+      closedByPullRequestsReferences(first: 1, includeClosedPrs: false) {
+        nodes {
+          number
+          state
+          url
+          repository { nameWithOwner isPrivate }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 class GitHubError(RuntimeError):
@@ -134,7 +155,7 @@ class GitHubClient:
     def __init__(self):
         self._opener = build_opener(_NoRedirect())
 
-    def _get_json(self, path: str, params: dict | None = None):
+    def _request_json(self, path: str, params: dict | None = None, *, payload: dict | None = None):
         if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
             raise ValueError("Invalid API path")
         url = "https://api.github.com" + path
@@ -143,12 +164,18 @@ class GitHubClient:
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "oss-sweep/0.1",
                    "X-GitHub-Api-Version": "2022-11-28"}
         token = os.environ.get("GITHUB_TOKEN")
+        request_data = None
+        if payload is not None:
+            if not token:
+                raise GitHubError("Set GITHUB_TOKEN to check GitHub's issue pull request links")
+            headers["Content-Type"] = "application/json"
+            request_data = json.dumps(payload).encode("utf-8")
         if token:
             if any(char.isspace() or not 33 <= ord(char) <= 126 for char in token):
                 raise GitHubError("GITHUB_TOKEN contains invalid characters")
             headers["Authorization"] = f"Bearer {token}"
         try:
-            with self._opener.open(Request(url, headers=headers), timeout=30) as response:
+            with self._opener.open(Request(url, data=request_data, headers=headers), timeout=30) as response:
                 data = response.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
             retry = (error.headers or {}).get("Retry-After")
@@ -176,14 +203,14 @@ class GitHubClient:
         return result
 
     def get(self, path: str, params: dict | None = None) -> dict:
-        result = self._get_json(path, params)
+        result = self._request_json(path, params)
         if not isinstance(result, dict):
             raise GitHubError("Expected a GitHub JSON object")
         return result
 
     def get_list(self, path: str, params: dict | None = None) -> list:
         """Read a REST array without changing get()'s object-only contract."""
-        result = self._get_json(path, params)
+        result = self._request_json(path, params)
         if not isinstance(result, list):
             raise GitHubError("Expected a GitHub JSON array")
         return result
@@ -305,6 +332,40 @@ class GitHubClient:
         if result["number"] != number:
             raise GitHubError("Issue response does not match the requested number")
         return result
+
+    def open_closing_pull_request(self, repo: str, number: int) -> str | None:
+        """Return one open PR that GitHub records as closing the issue, if any."""
+        owner, name = validate_repo(repo).split("/")
+        _integer(number, "Issue number", 1, 2**31 - 1)
+        result = self._request_json("/graphql", payload={
+            "query": _OPEN_CLOSING_PR_QUERY,
+            "variables": {"owner": owner, "name": name, "number": number},
+        })
+        if not isinstance(result, dict) or result.get("errors"):
+            raise GitHubError("GitHub could not verify the issue's closing pull requests")
+        try:
+            repository = result["data"]["repository"]
+            if any(repository[key] is not False for key in ("isPrivate", "isArchived", "isDisabled")):
+                raise ValueError
+            issue = repository["issue"]
+            if issue["url"].casefold() != f"https://github.com/{repo}/issues/{number}".casefold():
+                raise ValueError
+            nodes = issue["closedByPullRequestsReferences"]["nodes"]
+            if not isinstance(nodes, list) or len(nodes) > 1:
+                raise ValueError
+            if not nodes:
+                return None
+            pr = nodes[0]
+            if pr["state"] != "OPEN" or pr["repository"]["isPrivate"] is not False:
+                raise ValueError
+            pr_repo = validate_repo(pr["repository"]["nameWithOwner"])
+            pr_number = _integer(pr["number"], "Pull request number", 1)
+            url = f"https://github.com/{pr_repo}/pull/{pr_number}"
+            if pr["url"].casefold() != url.casefold():
+                raise ValueError
+            return url
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise GitHubError("GitHub did not provide verifiable public closing pull request data") from None
 
     def issue_comments(self, repo: str, number: int, limit=5, *, comments_total=None) -> dict:
         """Sample earliest comments, checking their count against known metadata."""
