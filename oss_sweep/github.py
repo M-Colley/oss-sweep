@@ -74,16 +74,19 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
 class _IssueWorkLink(HTMLParser):
     """Recognize a claim attached to an issue link in the current PR description."""
 
-    _claim = re.compile(r"\b(?:fix(?:es|ed|ing| for)?|(?:re)?solv(?:e|es|ed|ing)|"
-                        r"address(?:es|ed|ing)?|clos(?:e|es|ed|ing)|implement(?:s|ed|ing)?)"
-                        r"(?:\s*:\s*|\s+)(?:(?:the\s+)?issue\s+)?$", re.IGNORECASE)
+    _action = (r"\b(?:fix(?:es|ed|ing| for)?|(?:re)?solv(?:e|es|ed|ing)|"
+               r"address(?:es|ed|ing)?|clos(?:e|es|ed|ing)|implement(?:s|ed|ing)?)")
+    _suffix = r"(?:(?:the\s+)?issue\s+)?$"
+    _claim = re.compile(_action + r"\s+" + _suffix, re.IGNORECASE)
+    _claim_with_colon = re.compile(_action + r"(?:\s*:\s*|\s+)" + _suffix, re.IGNORECASE)
     _negation = re.compile(r"(?:\b(?:not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
     _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
     _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
 
-    def __init__(self, issue_url):
+    def __init__(self, issue_url, *, allow_colon=False):
         super().__init__()
         self.issue_url = issue_url.casefold()
+        self.claim = self._claim_with_colon if allow_colon else self._claim
         self.prefix = ""
         self.quoted = []
         self.found = False
@@ -95,7 +98,7 @@ class _IssueWorkLink(HTMLParser):
             self.prefix = ""
         elif tag == "a":
             href = dict(attrs).get("href") or ""
-            claim = self._claim.search(self.prefix)
+            claim = self.claim.search(self.prefix)
             if href.casefold() == self.issue_url and claim and not self._negation.search(self.prefix[:claim.start()]):
                 self.found = True
 
@@ -481,21 +484,27 @@ class GitHubClient:
             raise ValueError
         if pr["state"] == "CLOSED":
             return None
-        url = _public_pull_request_url(pr)
-        if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
-            raise ValueError
-        work_link = _IssueWorkLink(issue_url)
-        work_link.feed(pr["bodyHTML"])
-        work_link.close()
-        if not work_link.found:
-            return None
-        linked = {"state": pr["state"], "url": url}
-        if pr["state"] == "MERGED":
-            base, truncated = _issue_text(pr["baseRefName"], "pull request base branch", 255)
-            if not base or truncated:
+        is_merged = pr["state"] == "MERGED"
+        try:
+            url = _public_pull_request_url(pr)
+            if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
                 raise ValueError
-            linked.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
-        return linked
+            work_link = _IssueWorkLink(issue_url, allow_colon=is_merged)
+            work_link.feed(pr["bodyHTML"])
+            work_link.close()
+            if not work_link.found:
+                return None
+            linked = {"state": pr["state"], "url": url}
+            if is_merged:
+                base, truncated = _issue_text(pr["baseRefName"], "pull request base branch", 255)
+                if not base or truncated:
+                    raise ValueError
+                linked.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
+            return linked
+        except (AssertionError, AttributeError, GitHubError, KeyError, TypeError, ValueError):
+            if not is_merged:
+                raise
+            return None
 
     def issue_comments(self, repo: str, number: int, limit=5, *, comments_total=None) -> dict:
         """Sample earliest comments, checking their count against known metadata."""

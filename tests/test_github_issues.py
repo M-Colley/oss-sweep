@@ -133,13 +133,15 @@ class GitHubIssuesTests(unittest.TestCase):
                                 base_branch="release", merged_at="2024-03-03T00:00:00Z")
         plain = cross_reference(body.replace("Fixes", "See"), 20, "MERGED", merged_at="2024-04-03T00:00:00Z")
         first = pull_request_link_response(timeline=[older], next_cursor="more")
-        second = pull_request_link_response(timeline=[newer, plain, older])
+        colon_in_open_pr = cross_reference(body.replace("Fixes", "Is there a fix:"), 22)
+        incomplete_merge = cross_reference(body, 23, "MERGED")
+        second = pull_request_link_response(timeline=[newer, plain, older, colon_in_open_pr, incomplete_merge])
         with patch.object(client, "_request_json", side_effect=[first, second]):
             self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7), (None, {
                 "state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/19",
                 "base_branch": "release", "merged_at": "2024-03-03T00:00:00Z",
             }))
-        second = pull_request_link_response(timeline=[cross_reference(body, 21)])
+        second = pull_request_link_response(timeline=[incomplete_merge, cross_reference(body, 21)])
         with patch.object(client, "_request_json", side_effect=[first, second]):
             self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7),
                              (f"https://github.com/{REPOSITORY}/pull/21", None))
