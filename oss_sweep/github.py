@@ -28,7 +28,7 @@ class _NoRedirect(HTTPRedirectHandler):
 PR_REFERENCE_PAGE_SIZE = 25
 MAX_PR_REFERENCE_PAGES = 3
 
-_OPEN_LINKED_PR_QUERY = """
+_LINKED_PR_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     isPrivate
@@ -56,6 +56,8 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
                 state
                 url
                 bodyHTML
+                baseRefName
+                mergedAt
                 repository { nameWithOwner isPrivate }
               }
             }
@@ -74,7 +76,7 @@ class _IssueWorkLink(HTMLParser):
 
     _claim = re.compile(r"\b(?:fix(?:es|ed|ing| for)?|(?:re)?solv(?:e|es|ed|ing)|"
                         r"address(?:es|ed|ing)?|clos(?:e|es|ed|ing)|implement(?:s|ed|ing)?)"
-                        r"\s+(?:(?:the\s+)?issue\s+)?$", re.IGNORECASE)
+                        r"(?:\s*:\s*|\s+)(?:(?:the\s+)?issue\s+)?$", re.IGNORECASE)
     _negation = re.compile(r"(?:\b(?:not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
     _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
     _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -134,7 +136,7 @@ def _integer(value, name, minimum=0, maximum=2**63 - 1):
 
 
 def _public_pull_request_url(pr):
-    if pr["state"] != "OPEN" or pr["repository"]["isPrivate"] is not False:
+    if pr["repository"]["isPrivate"] is not False:
         raise ValueError
     repository = validate_repo(pr["repository"]["nameWithOwner"])
     number = _integer(pr["number"], "Pull request number", 1)
@@ -154,13 +156,13 @@ def _issue_text(value, name, maximum, *, multiline=False):
     return value[:maximum], len(value) > maximum
 
 
-def _issue_date(value):
+def _issue_date(value, name="issue timestamp"):
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
-        raise GitHubError("Malformed issue timestamp")
+        raise GitHubError(f"Malformed {name}")
     try:
         datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
-        raise GitHubError("Malformed issue timestamp") from None
+        raise GitHubError(f"Malformed {name}") from None
     return value
 
 
@@ -409,13 +411,19 @@ class GitHubClient:
 
     def open_linked_pull_request(self, repo: str, number: int) -> str | None:
         """Return an open closing PR or a verified same-repository work reference."""
+        open_pr, _ = self.linked_work_pull_requests(repo, number)
+        return open_pr
+
+    def linked_work_pull_requests(self, repo: str, number: int) -> tuple[str | None, dict | None]:
+        """Find an open claim, or the newest merged claim from the issue timeline."""
         owner, name = validate_repo(repo).split("/")
         _integer(number, "Issue number", 1, 2**31 - 1)
         issue_url = f"https://github.com/{repo}/issues/{number}"
         after, seen_cursors = None, set()
+        merged = None
         for _ in range(MAX_PR_REFERENCE_PAGES):
             result = self._request_json("/graphql", payload={
-                "query": _OPEN_LINKED_PR_QUERY,
+                "query": _LINKED_PR_QUERY,
                 "variables": {"owner": owner, "name": name, "number": number,
                               "limit": PR_REFERENCE_PAGE_SIZE, "after": after},
             })
@@ -432,18 +440,24 @@ class GitHubClient:
                 if not isinstance(closing, list) or len(closing) > 1:
                     raise ValueError
                 if closing:
-                    return _public_pull_request_url(closing[0])
+                    if closing[0]["state"] != "OPEN":
+                        raise ValueError
+                    return _public_pull_request_url(closing[0]), None
                 timeline = issue["timelineItems"]
                 nodes = timeline["nodes"]
                 if not isinstance(nodes, list) or len(nodes) > PR_REFERENCE_PAGE_SIZE:
                     raise ValueError
                 for event in nodes:
                     linked_pr = self._linked_timeline_pull_request(event, repo, issue_url)
-                    if linked_pr:
-                        return linked_pr
+                    if linked_pr is None:
+                        continue
+                    if linked_pr["state"] == "OPEN":
+                        return linked_pr["url"], None
+                    if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
+                        merged = linked_pr
                 page = timeline["pageInfo"]
                 if page["hasNextPage"] is False:
-                    return None
+                    return None, merged
                 after = page["endCursor"]
                 if page["hasNextPage"] is not True or not isinstance(after, str) or not 0 < len(after) <= 500:
                     raise ValueError
@@ -465,7 +479,7 @@ class GitHubClient:
             return None
         if pr["__typename"] != "PullRequest" or pr["state"] not in ("OPEN", "CLOSED", "MERGED"):
             raise ValueError
-        if pr["state"] != "OPEN":
+        if pr["state"] == "CLOSED":
             return None
         url = _public_pull_request_url(pr)
         if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
@@ -473,7 +487,15 @@ class GitHubClient:
         work_link = _IssueWorkLink(issue_url)
         work_link.feed(pr["bodyHTML"])
         work_link.close()
-        return url if work_link.found else None
+        if not work_link.found:
+            return None
+        linked = {"state": pr["state"], "url": url}
+        if pr["state"] == "MERGED":
+            base, truncated = _issue_text(pr["baseRefName"], "pull request base branch", 255)
+            if not base or truncated:
+                raise ValueError
+            linked.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
+        return linked
 
     def issue_comments(self, repo: str, number: int, limit=5, *, comments_total=None) -> dict:
         """Sample earliest comments, checking their count against known metadata."""

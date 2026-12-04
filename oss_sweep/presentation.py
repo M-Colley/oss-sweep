@@ -413,6 +413,13 @@ def render(data: dict) -> str:
             for item in linked[:_LIST_LIMIT]:
                 lines.append("  Skipped " + _text(item["repository"]) + " #" + _number(item["issue"]) +
                              " because GitHub linked the open PR " + _text(item["pull_request"]) + ".")
+        merged = data.get("merged_pull_requests", [])
+        if merged:
+            lines.append("Merged PRs claim work on " + _number(len(merged)) + " issue(s). Verify the current behavior before starting a patch.")
+            for item in merged[:_LIST_LIMIT]:
+                lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " | " +
+                             _text(item["pull_request"]) + " merged into " + _text(item["base_branch"]) +
+                             " on " + _text(item["merged_at"][:10]) + ".")
         for failure in data.get("failures", [])[:_LIST_LIMIT]:
             lines.append("Could not prepare/read " + _text(failure.get("repository")) +
                          (" #" + _number(failure["issue"]) if "issue" in failure else "") + ": " + _text(failure.get("error")))

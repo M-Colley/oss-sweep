@@ -456,7 +456,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         raise ValueError("No cached issues. Run: python -m oss_sweep issues REPO --all")
     catalog = (IssueCatalog(catalog_path, read_only=args.dry_run) if catalog_path.is_file() or not args.dry_run else None)
     client = GitHubClient()
-    scans, events, skipped, failures = [], [], [], []
+    scans, events, skipped, failures, merged_prs = [], [], [], [], []
     slots, deferred = args.max_tasks, 0
     last_attempt = None
     for repository in repositories:
@@ -532,7 +532,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 last_attempt = f"{repository}#{number}"
                 if args.skip_linked_prs:
                     try:
-                        linked_pr = client.open_linked_pull_request(repository, number)
+                        linked_pr, merged_pr = client.linked_work_pull_requests(repository, number)
                     except (GitHubError, ValueError) as error:
                         failures.append({"repository": repository, "issue": number, "error": str(error)})
                         continue
@@ -541,6 +541,10 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                                         "reason": "An open pull request links to work on this issue",
                                         "pull_request": linked_pr})
                         continue
+                    if merged_pr:
+                        merged_prs.append({"repository": repository, "issue": number,
+                                           "pull_request": merged_pr["url"], "base_branch": merged_pr["base_branch"],
+                                           "merged_at": merged_pr["merged_at"]})
                 try:
                     reused = previous is not None and not args.refresh
                     if reused:
@@ -630,6 +634,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             next_arguments = resume_args
     result = {"status": "issues_prepared" if args.prepare or args.enqueue else "issues_scanned",
               "repositories": scans, "tasks": events, "skipped": skipped, "failures": failures,
+              "merged_pull_requests": merged_prs,
               "deferred_issues": deferred,
               "issues_seen": sum(scan["returned"] for scan in scans), "dry_run": args.dry_run,
               "queued": args.enqueue and not args.dry_run, "calls_made": 0, "using_default_limits": using_default_limits,

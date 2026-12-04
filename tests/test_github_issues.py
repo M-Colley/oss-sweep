@@ -42,10 +42,12 @@ def pull_request_link_response(closing=(), timeline=(), next_cursor=None):
                               "hasNextPage": next_cursor is not None, "endCursor": next_cursor}}}}}}
 
 
-def cross_reference(body_html, number=19, state="OPEN", repository=REPOSITORY):
+def cross_reference(body_html, number=19, state="OPEN", repository=REPOSITORY,
+                    base_branch="develop", merged_at=None):
     return {"__typename": "CrossReferencedEvent", "isCrossRepository": repository != REPOSITORY,
             "source": {"__typename": "PullRequest", "number": number, "state": state,
                        "url": f"https://github.com/{repository}/pull/{number}", "bodyHTML": body_html,
+                       "baseRefName": base_branch, "mergedAt": merged_at,
                        "repository": {"nameWithOwner": repository, "isPrivate": False}}}
 
 
@@ -122,6 +124,25 @@ class GitHubIssuesTests(unittest.TestCase):
         with patch.object(client, "_request_json", return_value=pull_request_link_response(next_cursor="repeated")):
             with self.assertRaisesRegex(GitHubError, "verifiable public pull request link data"):
                 client.open_linked_pull_request(REPOSITORY, 7)
+
+    def test_newest_merged_claim_is_reported_and_does_not_stop_the_open_search(self):
+        client = GitHubClient()
+        body = f'<p>Fixes <a href="https://github.com/{REPOSITORY}/issues/7">#7</a></p>'
+        older = cross_reference(body, 18, "MERGED", merged_at="2024-02-03T00:00:00Z")
+        newer = cross_reference(body.replace("Fixes", "Fixes:"), 19, "MERGED",
+                                base_branch="release", merged_at="2024-03-03T00:00:00Z")
+        plain = cross_reference(body.replace("Fixes", "See"), 20, "MERGED", merged_at="2024-04-03T00:00:00Z")
+        first = pull_request_link_response(timeline=[older], next_cursor="more")
+        second = pull_request_link_response(timeline=[newer, plain, older])
+        with patch.object(client, "_request_json", side_effect=[first, second]):
+            self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7), (None, {
+                "state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/19",
+                "base_branch": "release", "merged_at": "2024-03-03T00:00:00Z",
+            }))
+        second = pull_request_link_response(timeline=[cross_reference(body, 21)])
+        with patch.object(client, "_request_json", side_effect=[first, second]):
+            self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7),
+                             (f"https://github.com/{REPOSITORY}/pull/21", None))
 
     def test_list_transport_accepts_arrays_while_get_stays_object_only(self):
         client = GitHubClient()
