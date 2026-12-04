@@ -68,6 +68,19 @@ def _number(value):
     return f"{value:,}" if type(value) is int else _text(value)
 
 
+def _assignee_status(assignees):
+    if assignees is None:
+        return "assignment unknown"
+    total = assignees["total"]
+    if total == 0:
+        status = "unassigned"
+    elif total <= 2:
+        status = "assigned to " + ", ".join(_text(login) for login in assignees["logins"])
+    else:
+        status = _number(total) + " assignees"
+    return status + (" (cached)" if assignees["source"] == "cache" else "")
+
+
 def _money(value):
     try:
         amount = Decimal(str(value)) / 1000000
@@ -392,14 +405,16 @@ def render(data: dict) -> str:
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
             lines.append("  Coverage: " + _text(scan.get("coverage", ""), 1000))
             for issue in scan.get("issues", [])[:5]:
-                lines.append("  #" + _number(issue.get("number")) + " " + _text(issue.get("title"), 160))
+                lines.append("  #" + _number(issue.get("number")) + " " + _text(issue.get("title"), 160) +
+                             " | " + _assignee_status(issue.get("assignees")))
             if len(scan.get("issues", [])) > 5:
                 lines.append("  Additional issue titles and URLs are in the manifest or --json output.")
             if scan.get("resume_command"):
                 lines.append("  Resume: " + _text(scan["resume_command"], 2000))
         for item in data.get("tasks", [])[:_LIST_LIMIT]:
             lines.append(_text(item.get("repository")) + " #" + _number(item.get("issue")) +
-                         (" | reused task " if item.get("reused") else " | task ") + _text(item.get("task_id")))
+                         (" | reused task " if item.get("reused") else " | task ") + _text(item.get("task_id")) +
+                         " | " + _assignee_status(item.get("assignees")))
             lines += _path(item, "task", "  Task file")
             if not item.get("comments_complete"):
                 lines.append("  Discussion context is partial; read the remaining comments before a handoff.")

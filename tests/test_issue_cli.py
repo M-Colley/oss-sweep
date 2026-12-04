@@ -188,6 +188,50 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.assertEqual(batch["tasks"], [])
         self.assertIn("no longer matches", batch["skipped"][0]["reason"])
 
+    def test_inventory_reports_bounded_assignees_and_unknown_metadata(self):
+        logins = [f"contributor-{number}" for number in range(12)]
+        self.github.items[0]["assignees"] = [{"login": login, "email": "private-field"} for login in logins]
+        self.github.items[1]["assignees"] = []
+        self.github.items[2]["assignees"] = [{"login": "not\na-login"}]
+
+        code, report = self.invoke("issues", REPOSITORY, "--all")
+        self.assertEqual(code, 0, report)
+        issues = report["repositories"][0]["issues"]
+        self.assertEqual(issues[0]["assignees"], {"logins": logins[:10], "total": 12, "source": "github"})
+        self.assertEqual(issues[1]["assignees"], {"logins": [], "total": 0, "source": "github"})
+        self.assertIsNone(issues[2]["assignees"])
+        self.assertNotIn("private-field", json.dumps(report))
+
+        code, summary = self.invoke("issues", REPOSITORY, "--from-cache", human=True)
+        self.assertEqual(code, 0, summary)
+        self.assertIn("12 assignees (cached)", summary)
+        self.assertIn("unassigned (cached)", summary)
+        self.assertIn("assignment unknown", summary)
+
+    def test_cached_preparation_reports_live_assignees_outside_task_payload(self):
+        catalog = IssueCatalog(self.state / "issues.sqlite3")
+        old_record = self.github.issue(REPOSITORY, 1)
+        old_record.pop("assignees", None)
+        catalog.save_page(REPOSITORY, [old_record])
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+
+        code, report = self.invoke("issues", REPOSITORY, "--from-cache", "--prepare")
+        self.assertEqual(code, 0, report)
+        self.assertIsNone(report["repositories"][0]["issues"][0]["assignees"])
+        prepared = report["tasks"][0]
+        self.assertEqual(prepared["assignees"], {"logins": ["current-owner"], "total": 1, "source": "github"})
+        self.assertNotIn("assignees", json.loads(Path(prepared["task"]).read_text())["issue"])
+
+        self.github.items[0]["assignees"] = []
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke("issues", REPOSITORY, "--from-cache", "--enqueue")
+        self.assertEqual(code, 0, report)
+        queued = report["tasks"][0]
+        self.assertTrue(queued["reused"])
+        self.assertEqual(queued["task_id"], prepared["task_id"])
+        self.assertEqual(queued["assignees"], {"logins": ["current-owner"], "total": 1, "source": "cache"})
+        live_issue.assert_not_called()
+
     def test_new_comments_between_scan_and_preparation_keep_valid_coverage(self):
         self.github.items[0]["comments"] = 1
         comments = [{"url": f"https://github.com/{REPOSITORY}/issues/1#issuecomment-{number}",

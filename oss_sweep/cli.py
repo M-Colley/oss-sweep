@@ -417,6 +417,16 @@ def _command_text(arguments):
     return "python -m oss_sweep " + shlex.join(map(str, arguments))
 
 
+def _reported_assignees(record, *, cached):
+    assignees = record.get("assignees")
+    if not isinstance(assignees, dict):
+        return None
+    logins, total = assignees.get("logins"), assignees.get("total")
+    if not isinstance(logins, list) or type(total) is not int or total < len(logins):
+        return None
+    return {"logins": logins, "total": total, "source": "cache" if cached else "github"}
+
+
 def _issue_campaign(args, config, state, *, using_default_limits=False):
     from .issues import IssueCatalog, IssueSource, check_issue_scope, prepare_issue_task
     if not 1 <= args.limit <= 10000 or not 1 <= args.max_tasks <= 1000 or not 0 <= args.comments <= 5:
@@ -486,8 +496,11 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     for label in labels:
                         resume_args += ["--label", label]
                     scan["resume_command"] = _command_text(resume_args)
-            scan["issues"] = [{key: record[key] for key in ("number", "url", "title", "state", "labels", "updated_at")}
-                              for record in records]
+            scan["issues"] = [
+                {**{key: record[key] for key in ("number", "url", "title", "state", "labels", "updated_at")},
+                 "assignees": _reported_assignees(record, cached=args.from_cache)}
+                for record in records
+            ]
             scans.append(scan)
             if not (args.prepare or args.enqueue):
                 continue
@@ -528,6 +541,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                                                   comments_limit=args.comments)
                     check_issue_scope(task, repository, number)
                     event = {"repository": repository, "issue": number, "issue_url": record["url"],
+                             "assignees": _reported_assignees(record, cached=args.from_cache and reused),
                              "task_id": task["id"], "base_sha": task["base_sha"], "reused": reused,
                              "files": [file["path"] for file in task["files"]], "tests": "not_run",
                              "comments_complete": task["issue"]["comments_complete"],
