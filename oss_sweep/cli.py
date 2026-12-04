@@ -532,14 +532,14 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 last_attempt = f"{repository}#{number}"
                 if args.skip_linked_prs:
                     try:
-                        closing_pr = client.open_closing_pull_request(repository, number)
+                        linked_pr = client.open_linked_pull_request(repository, number)
                     except (GitHubError, ValueError) as error:
                         failures.append({"repository": repository, "issue": number, "error": str(error)})
                         continue
-                    if closing_pr:
+                    if linked_pr:
                         skipped.append({"repository": repository, "issue": number,
-                                        "reason": "An open pull request is linked as closing this issue",
-                                        "pull_request": closing_pr})
+                                        "reason": "An open pull request links to work on this issue",
+                                        "pull_request": linked_pr})
                         continue
                 try:
                     reused = previous is not None and not args.refresh
@@ -932,7 +932,7 @@ def _parser():
     issues.add_argument("--prepare", action="store_true", help="Prepare bounded tasks for model review after scanning")
     issues.add_argument("--enqueue", action="store_true", help="Prepare tasks and add them to the budgeted worker queue")
     issues.add_argument("--skip-linked-prs", action="store_true",
-                        help="Skip issues with an open closing pull request (requires GITHUB_TOKEN)")
+                        help="Skip issues with an open pull request linked to the work (requires GITHUB_TOKEN)")
     issues.add_argument("--max-tasks", type=int, default=20, help="Maximum preparation/enqueue attempts across repositories (1–1000)")
     issues.add_argument("--comments", type=int, default=3, help="Include up to this many comments per prepared issue (0–5)")
     issues.add_argument("--file", action="append", default=[], help="Explicit source file; otherwise use mentioned files and bounded source selection")

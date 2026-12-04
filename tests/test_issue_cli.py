@@ -92,7 +92,7 @@ class IssueCLIIntegrationTests(unittest.TestCase):
 
     def test_prepare_and_enqueue_skip_linked_issues_within_the_attempt_limit(self):
         url = f"https://github.com/{REPOSITORY}/pull/19"
-        with patch.object(self.github, "open_closing_pull_request", side_effect=[url, None]) as lookup:
+        with patch.object(self.github, "open_linked_pull_request", side_effect=[url, None]) as lookup:
             code, report = self.invoke("issues", REPOSITORY, "--all", "--enqueue", "--max-tasks", "2",
                                        "--skip-linked-prs")
         self.assertEqual(code, 0, report)
@@ -105,19 +105,19 @@ class IssueCLIIntegrationTests(unittest.TestCase):
 
     def test_failed_pull_request_lookup_does_not_block_a_retry(self):
         args = ("issues", REPOSITORY, "--issue", "1", "--prepare", "--skip-linked-prs")
-        with patch.object(self.github, "open_closing_pull_request", side_effect=GitHubError("lookup failed")):
+        with patch.object(self.github, "open_linked_pull_request", side_effect=GitHubError("lookup failed")):
             code, failed = self.invoke(*args)
         self.assertEqual(code, 2)
         self.assertEqual(failed["tasks"], [])
         self.assertIn("lookup failed", failed["failures"][0]["error"])
         self.assertEqual(self.github.snapshots, 0)
-        with patch.object(self.github, "open_closing_pull_request", return_value=None):
+        with patch.object(self.github, "open_linked_pull_request", return_value=None):
             code, completed = self.invoke(*args)
         self.assertEqual(code, 0)
         self.assertEqual([task["issue"] for task in completed["tasks"]], [1])
 
     def test_cached_continuation_advances_past_a_linked_prefix(self):
-        with patch.object(self.github, "open_closing_pull_request",
+        with patch.object(self.github, "open_linked_pull_request",
                           side_effect=[f"https://github.com/{REPOSITORY}/pull/19", None]) as lookup:
             code, first = self.invoke("issues", REPOSITORY, "--all", "--prepare", "--max-tasks", "1",
                                       "--skip-linked-prs")
@@ -135,7 +135,7 @@ class IssueCLIIntegrationTests(unittest.TestCase):
 
     def test_cached_continuation_preserves_reverse_order_issue_selection(self):
         options = ("--issue", "3", "--issue", "1", "--prepare", "--max-tasks", "1", "--skip-linked-prs")
-        with patch.object(self.github, "open_closing_pull_request", return_value=None) as lookup:
+        with patch.object(self.github, "open_linked_pull_request", return_value=None) as lookup:
             code, first = self.invoke("issues", REPOSITORY, *options)
             self.assertEqual(code, 0, first)
             self.assertIn(f"{REPOSITORY}#1", first["preparation_resume_command"])

@@ -2,6 +2,7 @@
 
 import base64
 from datetime import datetime
+from html.parser import HTMLParser
 from http.client import HTTPException
 import json
 import os
@@ -13,9 +14,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 ISSUE_PAGE_SIZE = 100
 MAX_ISSUE_PAGES = 100
+PR_REFERENCE_PAGE_SIZE = 25
+MAX_PR_REFERENCE_PAGES = 3
 
-_OPEN_CLOSING_PR_QUERY = """
-query($owner: String!, $name: String!, $number: Int!) {
+_OPEN_LINKED_PR_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String) {
   repository(owner: $owner, name: $name) {
     isPrivate
     isArchived
@@ -30,6 +33,25 @@ query($owner: String!, $name: String!, $number: Int!) {
           repository { nameWithOwner isPrivate }
         }
       }
+      timelineItems(first: $limit, after: $after, itemTypes: [CROSS_REFERENCED_EVENT]) {
+        nodes {
+          __typename
+          ... on CrossReferencedEvent {
+            isCrossRepository
+            source {
+              __typename
+              ... on PullRequest {
+                number
+                state
+                url
+                bodyHTML
+                repository { nameWithOwner isPrivate }
+              }
+            }
+          }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
     }
   }
 }
@@ -43,6 +65,45 @@ class GitHubError(RuntimeError):
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _IssueWorkLink(HTMLParser):
+    """Recognize a claim attached to an issue link in the current PR description."""
+
+    _claim = re.compile(r"\b(?:fix(?:es|ed|ing| for)?|(?:re)?solv(?:e|es|ed|ing)|"
+                        r"address(?:es|ed|ing)?|clos(?:e|es|ed|ing)|implement(?:s|ed|ing)?)"
+                        r"\s+(?:(?:the\s+)?issue\s+)?$", re.IGNORECASE)
+    _negation = re.compile(r"(?:\b(?:not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
+    _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
+    _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self, issue_url):
+        super().__init__()
+        self.issue_url = issue_url.casefold()
+        self.prefix = ""
+        self.quoted = []
+        self.found = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._quoted:
+            self.quoted.append(tag)
+        if self.quoted or tag in self._boundary:
+            self.prefix = ""
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            claim = self._claim.search(self.prefix)
+            if href.casefold() == self.issue_url and claim and not self._negation.search(self.prefix[:claim.start()]):
+                self.found = True
+
+    def handle_endtag(self, tag):
+        if self.quoted and self.quoted[-1] == tag:
+            self.quoted.pop()
+        if tag in self._boundary or tag == "a":
+            self.prefix = ""
+
+    def handle_data(self, data):
+        if not self.quoted:
+            self.prefix = (self.prefix + data)[-200:]
 
 
 def validate_repo(repo: str) -> str:
@@ -68,6 +129,17 @@ def _integer(value, name, minimum=0, maximum=2**63 - 1):
     if type(value) is not int or not minimum <= value <= maximum:
         raise ValueError(f"{name} must be an integer from {minimum} to {maximum}")
     return value
+
+
+def _public_pull_request_url(pr):
+    if pr["state"] != "OPEN" or pr["repository"]["isPrivate"] is not False:
+        raise ValueError
+    repository = validate_repo(pr["repository"]["nameWithOwner"])
+    number = _integer(pr["number"], "Pull request number", 1)
+    url = f"https://github.com/{repository}/pull/{number}"
+    if pr["url"].casefold() != url.casefold():
+        raise ValueError
+    return url
 
 
 def _issue_text(value, name, maximum, *, multiline=False):
@@ -333,39 +405,73 @@ class GitHubClient:
             raise GitHubError("Issue response does not match the requested number")
         return result
 
-    def open_closing_pull_request(self, repo: str, number: int) -> str | None:
-        """Return one open PR that GitHub records as closing the issue, if any."""
+    def open_linked_pull_request(self, repo: str, number: int) -> str | None:
+        """Return an open closing PR or a verified same-repository work reference."""
         owner, name = validate_repo(repo).split("/")
         _integer(number, "Issue number", 1, 2**31 - 1)
-        result = self._request_json("/graphql", payload={
-            "query": _OPEN_CLOSING_PR_QUERY,
-            "variables": {"owner": owner, "name": name, "number": number},
-        })
-        if not isinstance(result, dict) or result.get("errors"):
-            raise GitHubError("GitHub could not verify the issue's closing pull requests")
-        try:
-            repository = result["data"]["repository"]
-            if any(repository[key] is not False for key in ("isPrivate", "isArchived", "isDisabled")):
-                raise ValueError
-            issue = repository["issue"]
-            if issue["url"].casefold() != f"https://github.com/{repo}/issues/{number}".casefold():
-                raise ValueError
-            nodes = issue["closedByPullRequestsReferences"]["nodes"]
-            if not isinstance(nodes, list) or len(nodes) > 1:
-                raise ValueError
-            if not nodes:
-                return None
-            pr = nodes[0]
-            if pr["state"] != "OPEN" or pr["repository"]["isPrivate"] is not False:
-                raise ValueError
-            pr_repo = validate_repo(pr["repository"]["nameWithOwner"])
-            pr_number = _integer(pr["number"], "Pull request number", 1)
-            url = f"https://github.com/{pr_repo}/pull/{pr_number}"
-            if pr["url"].casefold() != url.casefold():
-                raise ValueError
-            return url
-        except (AttributeError, KeyError, TypeError, ValueError):
-            raise GitHubError("GitHub did not provide verifiable public closing pull request data") from None
+        issue_url = f"https://github.com/{repo}/issues/{number}"
+        after, seen_cursors = None, set()
+        for _ in range(MAX_PR_REFERENCE_PAGES):
+            result = self._request_json("/graphql", payload={
+                "query": _OPEN_LINKED_PR_QUERY,
+                "variables": {"owner": owner, "name": name, "number": number,
+                              "limit": PR_REFERENCE_PAGE_SIZE, "after": after},
+            })
+            if not isinstance(result, dict) or result.get("errors"):
+                raise GitHubError("GitHub could not verify the issue's pull request links")
+            try:
+                repository = result["data"]["repository"]
+                if any(repository[key] is not False for key in ("isPrivate", "isArchived", "isDisabled")):
+                    raise ValueError
+                issue = repository["issue"]
+                if issue["url"].casefold() != issue_url.casefold():
+                    raise ValueError
+                closing = issue["closedByPullRequestsReferences"]["nodes"]
+                if not isinstance(closing, list) or len(closing) > 1:
+                    raise ValueError
+                if closing:
+                    return _public_pull_request_url(closing[0])
+                timeline = issue["timelineItems"]
+                nodes = timeline["nodes"]
+                if not isinstance(nodes, list) or len(nodes) > PR_REFERENCE_PAGE_SIZE:
+                    raise ValueError
+                for event in nodes:
+                    linked_pr = self._linked_timeline_pull_request(event, repo, issue_url)
+                    if linked_pr:
+                        return linked_pr
+                page = timeline["pageInfo"]
+                if page["hasNextPage"] is False:
+                    return None
+                after = page["endCursor"]
+                if page["hasNextPage"] is not True or not isinstance(after, str) or not 0 < len(after) <= 500:
+                    raise ValueError
+                if after in seen_cursors:
+                    raise ValueError
+                seen_cursors.add(after)
+            except (AssertionError, AttributeError, KeyError, TypeError, ValueError):
+                raise GitHubError("GitHub did not provide verifiable public pull request link data") from None
+        raise GitHubError("GitHub pull request reference search reached its page limit; inspect open pull requests manually")
+
+    @staticmethod
+    def _linked_timeline_pull_request(event, repo, issue_url):
+        if event["__typename"] != "CrossReferencedEvent" or type(event["isCrossRepository"]) is not bool:
+            raise ValueError
+        if event["isCrossRepository"]:
+            return None
+        pr = event["source"]
+        if pr["__typename"] == "Issue":
+            return None
+        if pr["__typename"] != "PullRequest" or pr["state"] not in ("OPEN", "CLOSED", "MERGED"):
+            raise ValueError
+        if pr["state"] != "OPEN":
+            return None
+        url = _public_pull_request_url(pr)
+        if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
+            raise ValueError
+        work_link = _IssueWorkLink(issue_url)
+        work_link.feed(pr["bodyHTML"])
+        work_link.close()
+        return url if work_link.found else None
 
     def issue_comments(self, repo: str, number: int, limit=5, *, comments_total=None) -> dict:
         """Sample earliest comments, checking their count against known metadata."""
