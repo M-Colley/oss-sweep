@@ -14,6 +14,17 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 ISSUE_PAGE_SIZE = 100
 MAX_ISSUE_PAGES = 100
+
+
+class GitHubError(RuntimeError):
+    pass
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 PR_REFERENCE_PAGE_SIZE = 25
 MAX_PR_REFERENCE_PAGES = 3
 
@@ -56,15 +67,6 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
   }
 }
 """
-
-
-class GitHubError(RuntimeError):
-    pass
-
-
-class _NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class _IssueWorkLink(HTMLParser):
