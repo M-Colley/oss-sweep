@@ -847,12 +847,16 @@ def _parser():
     configure.add_argument("--input-rate")
     configure.add_argument("--output-rate")
     commands.add_parser("doctor", help="Check setup and show the next step; uses no inference")
-    discover = commands.add_parser("discover", help="Search a bounded set of public GitHub repositories")
-    discover.add_argument("--query", required=True)
+    discover = commands.add_parser("discover", help="Find a bounded set of public GitHub repositories")
+    discovery_source = discover.add_mutually_exclusive_group(required=True)
+    discovery_source.add_argument("--query", help="GitHub repository search query")
+    discovery_source.add_argument("--starred-by", metavar="USER", help="Public repositories starred by a GitHub user")
     discover.add_argument("--limit", type=int, default=30)
+    discover.add_argument("--start-page", type=int, default=1, help="First GitHub page for --starred-by")
+    discover.add_argument("--start-offset", type=int, default=0, help="Number of raw entries to skip on the first starred page")
     discover.add_argument("--out", type=Path)
-    discover.add_argument("--save", action="store_true", help="Save search results to your repository list")
-    discover.add_argument("--group", help="Save search results in this named group")
+    discover.add_argument("--save", action="store_true", help="Save candidates to your repository list")
+    discover.add_argument("--group", help="Save candidates in this named group")
     repos = commands.add_parser("repos", help="Choose repositories by name, URL, file, or saved search")
     repos.set_defaults(repos_action="list")
     repos.add_argument("--group", default=None)
@@ -974,7 +978,13 @@ def main(argv=None):
         if args.command == "repos":
             return _repos_command(args)
         if args.command == "discover":
-            found = GitHubClient().discover(args.query, args.limit)
+            client = GitHubClient()
+            if args.starred_by is not None:
+                found = client.starred(args.starred_by, args.limit, start_page=args.start_page, start_offset=args.start_offset)
+            else:
+                if args.start_page != 1 or args.start_offset:
+                    raise ValueError("--start-page and --start-offset require --starred-by")
+                found = client.discover(args.query, args.limit)
             if args.save or args.group is not None:
                 store = _repo_store(args)
                 saved = store.add([item["repository"] for item in found["repositories"]], args.group or "default")

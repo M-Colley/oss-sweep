@@ -424,6 +424,8 @@ def render(data: dict) -> str:
         lines = [f"Found {len(repos)} repository candidate(s)."]
         if data.get("query"):
             lines.append("Query: " + _text(data["query"]))
+        if data.get("starred_by"):
+            lines.append("Starred by " + _text(data["starred_by"]) + ".")
         for index, repo in enumerate(repos[:_LIST_LIMIT], 1):
             if not isinstance(repo, dict):
                 continue
@@ -436,6 +438,9 @@ def render(data: dict) -> str:
         lines.append("Coverage: " + _text(data.get("coverage") or "Bounded search; this is not a complete GitHub inventory."))
         if data.get("incomplete_results"):
             lines.append("GitHub reported incomplete search results. Narrow the query to improve coverage.")
+        if data.get("starred_by") and isinstance(data.get("next_cursor"), dict):
+            cursor = data["next_cursor"]
+            lines.append(f"Continue with --start-page {cursor['page']} --start-offset {cursor['offset']}.")
         if data.get("saved_group") is not None:
             lines.append("Saved " + _number(data.get("saved_count", 0)) + " repository candidate(s) to group " + _text(data["saved_group"], 100) + ".")
         lines += _path(data, "output", "Saved results")
