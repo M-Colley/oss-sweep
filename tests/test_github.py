@@ -61,6 +61,43 @@ class GitHubTests(unittest.TestCase):
                 client.discover(query, limit)
         client.get.assert_not_called()
 
+    def test_starred_discovers_unique_public_candidates_across_pages(self):
+        client = GitHubClient()
+        first_page = [repository("one")] + [repository(f"fork-{i}", fork=True) for i in range(99)]
+        client.get_list = Mock(side_effect=[
+            first_page,
+            [repository("ONE"), repository("private", private=True), repository("archived", archived=True),
+             repository("disabled", disabled=True), repository("two")],
+        ])
+
+        result = client.starred("M-Colley", limit=3)
+
+        self.assertEqual([item["repository"] for item in result["repositories"]], ["owner/one", "owner/two"])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["scanned_results"], 105)
+        self.assertEqual([call.args for call in client.get_list.call_args_list], [
+            ("/users/M-Colley/starred", {"sort": "created", "direction": "desc", "per_page": 100, "page": page})
+            for page in (1, 2)
+        ])
+
+    def test_starred_reports_a_truncated_result_and_rejects_invalid_username(self):
+        client = GitHubClient()
+        client.get_list = Mock(return_value=[repository("one"), repository("two")])
+
+        with self.assertRaises(ValueError):
+            client.starred("../user")
+        client.get_list.assert_not_called()
+
+        result = client.starred("octocat", limit=1)
+        self.assertEqual(result["returned"], 1)
+        self.assertFalse(result["complete"])
+        self.assertIn("result limit", result["coverage"])
+        self.assertEqual(result["next_cursor"], {"page": 1, "offset": 1})
+
+        resumed = client.starred("octocat", limit=1, start_page=1, start_offset=1)
+        self.assertEqual([item["repository"] for item in resumed["repositories"]], ["owner/two"])
+        self.assertTrue(resumed["complete"])
+
     def test_snapshot_resolves_branch_once_then_uses_immutable_tree_sha(self):
         client = GitHubClient()
         client.get = Mock(side_effect=[

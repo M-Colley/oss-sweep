@@ -72,6 +72,14 @@ python -m oss_sweep discover --query 'language:Python topic:python-library stars
 
 `discover --group NAME` saves its results; `--save` without a group uses `default`. Search coverage is reported, since GitHub cannot return every matching repository through one query.
 
+Use a GitHub account's public stars as the source for a candidate group:
+
+```powershell
+python -m oss_sweep discover --starred-by USER --limit 100 --group starred
+```
+
+Starred discovery lists active public repositories in reverse order of when the user starred them and skips forks. When a limit stops the listing, resume with the reported `--start-page` and `--start-offset` for the same user. Star changes can shift those positions between runs. Saving adds memberships to the group. Use a separate `--repos-file` or save to `--out` for additional batches once a registry reaches its 1,000-repository capacity. Check licenses, contribution policies and any maintainer opt-outs before selecting issues.
+
 ## Scan issues and prepare fixes
 
 Inventory a repository's issues, then prepare a bounded batch for a configured worker:
