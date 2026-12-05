@@ -85,6 +85,19 @@ class GitHubTests(unittest.TestCase):
         with self.assertRaises(GitHubError):
             client.snapshot("owner/example")
 
+    def test_explicit_base_branch_uses_branch_lookup_and_pins_returned_tree(self):
+        client = GitHubClient()
+        head = {"sha": "a" * 40, "commit": {"tree": {"sha": "b" * 40}}}
+        client.get = Mock(side_effect=[
+            {"default_branch": "main"},
+            {"name": "release/next", "commit": head},
+            {"tree": [], "truncated": False},
+        ])
+        metadata, commit, tree = client.snapshot("owner/example", base_branch="release/next")
+        self.assertEqual(commit, head["sha"])
+        self.assertEqual(client.get.call_args_list[1].args[0], "/repos/owner/example/branches/release%2Fnext")
+        self.assertEqual(client.get.call_args_list[2].args[0], "/repos/owner/example/git/trees/" + "b" * 40)
+
     def test_blob_rejects_binary_oversized_invalid_utf8_and_bad_base64(self):
         client = GitHubClient()
         for raw in [b"x\0y", b"\xff", b"x" * 11]:

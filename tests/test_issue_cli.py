@@ -1,10 +1,11 @@
 """Issue inventory through proposal review, with SQLite and synthetic GitHub data."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -31,6 +32,7 @@ class FixtureGitHub(GitHubClient):
                       "src/average.py": "def mean(values):\n    return sum(values) // len(values)\n"}
         self.base_sha = "a" * 40
         self.pages, self.snapshots, self.blobs = [], 0, 0
+        self.snapshot_branches = []
         self.fail_page = None
 
     def get(self, path, params=None):
@@ -53,8 +55,13 @@ class FixtureGitHub(GitHubClient):
         offset = (params["page"] - 1) * params["per_page"]
         return items[offset:offset + params["per_page"]]
 
-    def snapshot(self, repository):
+    def snapshot(self, repository, *, base_branch=None):
         self.snapshots += 1
+        self.snapshot_branches.append(base_branch)
+        if base_branch == "missing":
+            raise GitHubError("GitHub returned HTTP 404")
+        if base_branch not in (None, "dev"):
+            raise AssertionError(f"Unexpected synthetic base branch: {base_branch}")
         entries = []
         for path, content in self.files.items():
             raw = content.encode()
@@ -126,6 +133,72 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         snapshots = self.github.snapshots
         _, queued = self.invoke("issues", REPOSITORY, "--from-cache", "--enqueue")
         self.assertEqual(queued["tasks"][0]["task_id"], first["tasks"][0]["task_id"])
+        self.assertTrue(queued["tasks"][0]["reused"])
+        self.assertEqual(self.github.snapshots, snapshots)
+
+    def test_failed_branch_refresh_does_not_block_previously_prepared_work(self):
+        _, default = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare")
+        code, failed = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare",
+                                   "--base-branch", "missing", "--refresh")
+        self.assertEqual(code, 2, failed)
+        self.assertIn("HTTP 404", failed["failures"][0]["error"])
+
+        code, queued = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue")
+        self.assertEqual(code, 0, queued)
+        self.assertEqual(queued["tasks"][0]["task_id"], default["tasks"][0]["task_id"])
+        self.assertTrue(queued["tasks"][0]["reused"])
+
+    def test_preparation_failures_only_block_retries_for_the_same_base_branch(self):
+        code, failed = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare", "--base-branch", "missing")
+        self.assertEqual(code, 2, failed)
+        _, blocked = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare", "--base-branch", "missing")
+        self.assertIn("HTTP 404", blocked["skipped"][0]["previous_error"])
+        code, default = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare")
+        self.assertEqual(code, 0, default)
+        self.assertEqual(len(default["tasks"]), 1)
+
+        code, failed = self.invoke("issues", REPOSITORY, "--issue", "2", "--prepare", "--file", "missing.py")
+        self.assertEqual(code, 2, failed)
+        code, alternate = self.invoke("issues", REPOSITORY, "--issue", "2", "--prepare", "--base-branch", "dev")
+        self.assertEqual(code, 0, alternate)
+        self.assertEqual(alternate["tasks"][0]["base_branch"], "dev")
+
+    def test_explicit_base_branch_requires_refresh_before_reusing_issue_work(self):
+        _, default = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare")
+        original = default["tasks"][0]
+        catalog_path = self.state / "issues.sqlite3"
+        with closing(sqlite3.connect(catalog_path)) as connection, connection:
+            connection.execute("DROP TABLE prepared_branches")
+            connection.execute("DROP TABLE branch_failures")
+        before = catalog_path.read_bytes()
+
+        code, preview = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue",
+                                    "--base-branch", "dev", "--dry-run")
+        self.assertEqual(code, 0, preview)
+        self.assertEqual(preview["tasks"], [])
+        self.assertIn("different base branch", preview["skipped"][0]["reason"])
+        self.assertIn("--base-branch", preview["next_command"])
+        self.assertFalse((self.state / "queue.sqlite3").exists())
+        self.assertEqual(catalog_path.read_bytes(), before)
+
+        code, refreshed = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare",
+                                      "--base-branch", "dev", "--refresh")
+        self.assertEqual(code, 0, refreshed)
+        switched = refreshed["tasks"][0]
+        self.assertEqual(switched["base_branch"], "dev")
+        self.assertEqual(self.github.snapshot_branches, [None, "dev"])
+        self.assertEqual(switched["base_sha"], original["base_sha"])
+        self.assertNotEqual(switched["task_id"], original["task_id"])
+        saved = json.loads(Path(switched["task"]).read_text())
+        self.assertEqual(saved["base_branch"], "dev")
+        validate_task(saved)
+
+        _, legacy = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue")
+        self.assertEqual(legacy["tasks"], [])
+        self.assertIn("different base branch", legacy["skipped"][0]["reason"])
+        snapshots = self.github.snapshots
+        _, queued = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue", "--base-branch", "dev")
+        self.assertEqual(queued["tasks"][0]["task_id"], switched["task_id"])
         self.assertTrue(queued["tasks"][0]["reused"])
         self.assertEqual(self.github.snapshots, snapshots)
 

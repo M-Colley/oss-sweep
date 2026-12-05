@@ -102,6 +102,8 @@ Pages are checkpointed in a local SQLite catalog under the selected state direct
 
 Repeated `--prepare` batches skip previously prepared issues, advancing to later work. `--enqueue` can reuse and queue prepared tasks that have not yet been enqueued without rebuilding their source context. Such tasks keep their original issue/source snapshot; a comment update does not automatically create another job. Use `--refresh` explicitly to regenerate context and pin source again.
 
+`prepare`, `issues --prepare`, `issues --enqueue`, and `upgrade-libs` use each repository's default branch for source. Pass `--base-branch dev` when the project requires work against `dev`. The task records the requested branch and its pinned commit. Use `--refresh` when changing the branch for an already prepared issue.
+
 Preparation failures are recorded separately and skipped in later batches, so one unresolved failure cannot keep other issues out of the batch. Retry deliberately with `issues OWNER/REPO --issue N --prepare --refresh`, replacing `N` with the affected issue number. The same refresh flag regenerates previously prepared work; older queued snapshots remain unchanged.
 
 `--max-tasks` defaults to 20 across the entire invocation and bounds new or reusable tasks not already enqueued. `--enqueue` implies preparation; previously queued work is not automatically replayed. `--out PATH` selects the scan manifest, with coverage and prepared task paths. `--dry-run` saves no manifest/task files and updates neither issue catalog nor queue, while still allowing evidence reads.

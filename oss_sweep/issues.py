@@ -31,9 +31,14 @@ class IssueCatalog:
                 CREATE TABLE IF NOT EXISTS prepared (
                     repository TEXT NOT NULL, number INTEGER NOT NULL, task_id TEXT NOT NULL,
                     enqueued INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repository, number));
+                CREATE TABLE IF NOT EXISTS prepared_branches (
+                    task_id TEXT PRIMARY KEY, base_branch TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS failures (
                     repository TEXT NOT NULL, number INTEGER NOT NULL, error TEXT NOT NULL,
                     PRIMARY KEY(repository, number));
+                CREATE TABLE IF NOT EXISTS branch_failures (
+                    repository TEXT NOT NULL, number INTEGER NOT NULL, base_branch TEXT NOT NULL,
+                    error TEXT NOT NULL, PRIMARY KEY(repository, number, base_branch));
             """)
 
     @contextmanager
@@ -82,34 +87,67 @@ class IssueCatalog:
 
     def prepared(self, repository, number):
         with self._transaction() as connection:
-            row = connection.execute("SELECT task_id,enqueued FROM prepared WHERE repository=? AND number=?",
-                                     (repository, number)).fetchone()
+            if self._has_branch_table(connection, "prepared_branches"):
+                row = connection.execute("SELECT task_id,enqueued,base_branch FROM prepared "
+                                         "LEFT JOIN prepared_branches USING(task_id) WHERE repository=? AND number=?",
+                                         (repository, number)).fetchone()
+            else:
+                row = connection.execute("SELECT task_id,enqueued,NULL AS base_branch FROM prepared "
+                                         "WHERE repository=? AND number=?", (repository, number)).fetchone()
         if row is None:
             return None
         if not re.fullmatch(r"[a-f0-9]{24}", row["task_id"]):
             raise ValueError("Invalid issue task mapping in the local catalog")
-        return {"task_id": row["task_id"], "enqueued": bool(row["enqueued"])}
+        return {"task_id": row["task_id"], "enqueued": bool(row["enqueued"]),
+                "base_branch": row["base_branch"]}
 
-    def register(self, repository, number, task_id, refresh=False):
+    def register(self, repository, number, task_id, refresh=False, *, base_branch=None):
         with self._transaction() as connection:
+            if base_branch is not None:
+                connection.execute("INSERT OR IGNORE INTO prepared_branches VALUES(?,?)", (task_id, base_branch))
             if refresh:
                 connection.execute("INSERT INTO prepared VALUES(?,?,?,0) ON CONFLICT(repository,number) DO UPDATE SET "
                                    "enqueued=CASE WHEN prepared.task_id=excluded.task_id THEN prepared.enqueued ELSE 0 END,"
                                    "task_id=excluded.task_id", (repository, number, task_id))
             else:
                 connection.execute("INSERT OR IGNORE INTO prepared VALUES(?,?,?,0)", (repository, number, task_id))
-            connection.execute("DELETE FROM failures WHERE repository=? AND number=?", (repository, number))
+            if base_branch is None:
+                connection.execute("DELETE FROM failures WHERE repository=? AND number=?", (repository, number))
+            else:
+                connection.execute("DELETE FROM branch_failures WHERE repository=? AND number=? AND base_branch=?",
+                                   (repository, number, base_branch))
         return self.prepared(repository, number)
 
-    def failure(self, repository, number):
+    def _has_branch_table(self, connection, name):
+        if not self.read_only:
+            return True
+        # Inspect the legacy schema and read the mapping from the same snapshot.
+        connection.execute("BEGIN")
+        return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                                  (name,)).fetchone() is not None
+
+    def failure(self, repository, number, *, base_branch=None):
         with self._transaction() as connection:
-            row = connection.execute("SELECT error FROM failures WHERE repository=? AND number=?", (repository, number)).fetchone()
+            if base_branch is None:
+                row = connection.execute("SELECT error FROM failures WHERE repository=? AND number=?",
+                                         (repository, number)).fetchone()
+            elif self._has_branch_table(connection, "branch_failures"):
+                row = connection.execute("SELECT error FROM branch_failures WHERE repository=? AND number=? AND base_branch=?",
+                                         (repository, number, base_branch)).fetchone()
+            else:
+                return None
         return row[0] if row else None
 
-    def record_failure(self, repository, number, error):
+    def record_failure(self, repository, number, error, *, base_branch=None):
+        message = str(error)[:4000]
         with self._transaction() as connection:
-            connection.execute("INSERT INTO failures VALUES(?,?,?) ON CONFLICT(repository,number) DO UPDATE SET error=excluded.error",
-                               (repository, number, str(error)[:4000]))
+            if base_branch is None:
+                connection.execute("INSERT INTO failures VALUES(?,?,?) ON CONFLICT(repository,number) DO UPDATE SET error=excluded.error",
+                                   (repository, number, message))
+            else:
+                connection.execute("INSERT INTO branch_failures VALUES(?,?,?,?) "
+                                   "ON CONFLICT(repository,number,base_branch) DO UPDATE SET error=excluded.error",
+                                   (repository, number, base_branch, message))
 
     def mark_enqueued(self, repository, number, task_id):
         with self._transaction() as connection:
@@ -120,19 +158,23 @@ class IssueCatalog:
 class IssueSource:
     """Reuse one repository revision and a bounded blob cache for a campaign."""
 
-    def __init__(self, client, repository):
+    def __init__(self, client, repository, *, base_branch=None):
         self.client, self.repository = client, repository
+        self.base_branch = base_branch
         self._snapshot = None
         self._blobs = OrderedDict()
         self._cache_bytes = 0
         self._paths = None
         self._basenames = defaultdict(list)
 
-    def snapshot(self, repository):
+    def snapshot(self, repository, *, base_branch=None):
         if repository != self.repository:
             raise ValueError("Issue source belongs to a different repository")
+        if base_branch is not None and base_branch != self.base_branch:
+            raise ValueError("Issue source belongs to a different base branch")
         if self._snapshot is None:
-            self._snapshot = self.client.snapshot(repository)
+            options = {"base_branch": self.base_branch} if self.base_branch is not None else {}
+            self._snapshot = self.client.snapshot(repository, **options)
         return self._snapshot
 
     def blob(self, repository, sha, max_bytes):
@@ -191,10 +233,13 @@ def prepare_issue_task(source, issue, limits, *, requested_files=(), comments_li
                  "or in need of more information/domain expertise. Do not assume an issue is a confirmed bug. "
                  "If a justified fix cannot be established, return an empty diff and explain the evidence gap. "
                  "Check existing related work before any maintainer handoff; an issue snapshot is not a duplicate-PR check.")
-    task = prepare_task(source, source.repository, "bugfix", objective, "", requested, limits)
+    task = prepare_task(source, source.repository, "bugfix", objective, "", requested, limits,
+                        base_branch=source.base_branch)
     return attach_issue(task, context)
 
 
-def check_issue_scope(task, repository, number):
+def check_issue_scope(task, repository, number, *, base_branch=None):
     if task["repository"].casefold() != repository.casefold() or task.get("issue", {}).get("number") != number:
         raise ValueError("Saved task belongs to another repository or issue. Use --refresh with the selected --issue to rebuild it.")
+    if task.get("base_branch") != base_branch:
+        raise ValueError("Saved task targets a different base branch. Use --refresh to prepare it again.")

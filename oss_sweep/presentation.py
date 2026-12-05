@@ -209,6 +209,8 @@ def _campaign_lines(data):
             label += " | " + _text(task["kind"]).replace("-", " ")
         if task.get("target"):
             label += " | target " + _text(task["target"], 80)
+        if task.get("base_branch"):
+            label += " | base branch " + _text(task["base_branch"], 255)
         lines.append(f"{index}. {label}")
         lines += _manifest_lines(task.get("files", []))
         if task.get("task"):
@@ -308,6 +310,8 @@ def render(data: dict) -> str:
         lines.append(_next(data, _CLI + " doctor"))
     elif status == "task_prepared":
         lines = ["Task prepared for " + _text(data.get("repository")) + "."]
+        if data.get("base_branch"):
+            lines.append("Base branch " + _text(data["base_branch"], 255))
         if data.get("target"):
             lines.append("Target: " + _text(data["target"]))
         files = data.get("files", [])
@@ -400,6 +404,8 @@ def render(data: dict) -> str:
         for item in data.get("tasks", [])[:_LIST_LIMIT]:
             lines.append(_text(item.get("repository")) + " #" + _number(item.get("issue")) +
                          (" | reused task " if item.get("reused") else " | task ") + _text(item.get("task_id")))
+            if item.get("base_branch"):
+                lines.append("  Base branch " + _text(item["base_branch"], 255))
             lines += _path(item, "task", "  Task file")
             if not item.get("comments_complete"):
                 lines.append("  Discussion context is partial; read the remaining comments before a handoff.")
@@ -407,6 +413,9 @@ def render(data: dict) -> str:
             lines.append("Additional task paths are in the manifest and --json output.")
         if data.get("skipped"):
             lines.append(f"Reused/skipped existing or out-of-scope work: {len(data['skipped'])}; details are in the manifest or --json output.")
+            for item in data["skipped"][:_LIST_LIMIT]:
+                if "requested_base_branch" in item:
+                    lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " " + _text(item["reason"]))
         for failure in data.get("failures", [])[:_LIST_LIMIT]:
             lines.append("Could not prepare/read " + _text(failure.get("repository")) +
                          (" #" + _number(failure["issue"]) if "issue" in failure else "") + ": " + _text(failure.get("error")))
