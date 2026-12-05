@@ -32,6 +32,20 @@ def validate_repo(repo: str) -> str:
     return repo
 
 
+def validate_base_branch(branch: str) -> str:
+    if (not isinstance(branch, str) or not 1 <= len(branch) <= 255
+            or branch.startswith("-") or branch.endswith(".") or branch == "@"
+            or ".." in branch or "@{" in branch
+            or any(ord(char) <= 32 or ord(char) == 127 or char in "~^:?*[\\" for char in branch)
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))):
+        raise ValueError("Base branch must be a Git branch name, such as dev or release/next")
+    try:
+        branch.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("Base branch must be valid UTF-8") from None
+    return branch
+
+
 def _sha(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{40}", value) is not None
 
@@ -396,16 +410,24 @@ class GitHubClient:
                 "search_requests": requests, "scanned_results": scanned,
                 "coverage": "A bounded search, not a complete GitHub inventory. Results are sorted by update time."}
 
-    def snapshot(self, repo: str) -> tuple[dict, str, dict]:
+    def snapshot(self, repo: str, *, base_branch: str | None = None) -> tuple[dict, str, dict]:
         validate_repo(repo)
+        if base_branch is not None:
+            validate_base_branch(base_branch)
         metadata = self.get(f"/repos/{repo}")
         flags = _flags(metadata)
         if flags["private"] or flags["archived"] or flags["disabled"]:
             raise GitHubError("Only active public repositories are supported")
-        branch = metadata.get("default_branch")
-        if not isinstance(branch, str) or not branch:
-            raise GitHubError("Repository has no default branch")
-        commit = self.get(f"/repos/{repo}/commits/{quote(branch, safe='')}")
+        if base_branch is None:
+            branch = metadata.get("default_branch")
+            if not isinstance(branch, str) or not branch:
+                raise GitHubError("Repository has no default branch")
+            commit = self.get(f"/repos/{repo}/commits/{quote(branch, safe='')}")
+        else:
+            branch = self.get(f"/repos/{repo}/branches/{quote(base_branch, safe='')}")
+            commit = branch.get("commit")
+            if branch.get("name") != base_branch or not isinstance(commit, dict):
+                raise GitHubError("Invalid response for the requested base branch")
         sha = commit.get("sha", "")
         if not _sha(sha):
             raise GitHubError("Invalid commit SHA")

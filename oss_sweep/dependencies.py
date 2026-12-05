@@ -250,7 +250,7 @@ def _add_hint(task, hint):
     return False
 
 
-def prepare_dependency_task(client, repo, limits, packages=None, target_python="", objective="") -> dict:
+def prepare_dependency_task(client, repo, limits, packages=None, target_python="", objective="", *, base_branch=None) -> dict:
     """Prepare a static campaign; the caller may separately attach registry evidence."""
     filters = _filters(packages)
     validate_target("dependency-upgrade", target_python)
@@ -268,7 +268,7 @@ def prepare_dependency_task(client, repo, limits, packages=None, target_python="
               "Do not execute setup.py, install packages or mutate the target repository during planning.")
     if objective.strip():
         goal += " Additional goal: " + objective.strip()
-    task = prepare_task(client, repo, "dependency-upgrade", goal, target_python, [], limits)
+    task = prepare_task(client, repo, "dependency-upgrade", goal, target_python, [], limits, base_branch=base_branch)
     inventory = dependency_inventory(task["files"])
     selected = [dependency for dependency in inventory["dependencies"] if _matches(dependency, filters)]
     _add_hint(task, f"Static inventory: {len(inventory['dependencies'])} supported declarations across {', '.join(inventory['ecosystems']) or 'no identified ecosystems'}; {len(selected)} match this campaign. No registry lookup was performed by preparation.")
