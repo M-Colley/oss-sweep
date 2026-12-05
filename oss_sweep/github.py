@@ -142,10 +142,14 @@ class GitHubClient:
             url += "?" + urlencode(params)
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "oss-sweep/0.1",
                    "X-GitHub-Api-Version": "2022-11-28"}
-        token = os.environ.get("GITHUB_TOKEN")
+        token_name = "GITHUB_TOKEN"
+        token = os.environ.get(token_name)
+        if not token:
+            token_name = "GH_TOKEN"
+            token = os.environ.get(token_name)
         if token:
             if any(char.isspace() or not 33 <= ord(char) <= 126 for char in token):
-                raise GitHubError("GITHUB_TOKEN contains invalid characters")
+                raise GitHubError(f"{token_name} contains invalid characters")
             headers["Authorization"] = f"Bearer {token}"
         try:
             with self._opener.open(Request(url, headers=headers), timeout=30) as response:
