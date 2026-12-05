@@ -100,6 +100,46 @@ class GitHubTests(unittest.TestCase):
     def test_redirects_are_not_followed(self):
         self.assertIsNone(_NoRedirect().redirect_request(None, None, 302, "secret", {}, "https://evil.test"))
 
+    def test_transport_authenticates_with_the_first_nonempty_token(self):
+        cases = [
+            ({}, None),
+            ({"GITHUB_TOKEN": "", "GH_TOKEN": ""}, None),
+            ({"GITHUB_TOKEN": "primary-token"}, "Bearer primary-token"),
+            ({"GH_TOKEN": "cli-token"}, "Bearer cli-token"),
+            ({"GITHUB_TOKEN": "", "GH_TOKEN": "cli-token"}, "Bearer cli-token"),
+            ({"GITHUB_TOKEN": "primary-token", "GH_TOKEN": "ignored token"}, "Bearer primary-token"),
+        ]
+        for environment, authorization in cases:
+            with (
+                self.subTest(variables=tuple(environment)),
+                patch.dict("os.environ", environment, clear=True),
+                patch("oss_sweep.github.build_opener") as build_opener,
+            ):
+                client = GitHubClient()
+                build_opener.return_value.open.return_value = FakeResponse(b"{}")
+
+                self.assertEqual(client.get("/search/repositories"), {})
+
+                request = build_opener.return_value.open.call_args.args[0]
+                self.assertEqual(request.get_header("Authorization"), authorization)
+
+    def test_transport_rejects_the_selected_invalid_token_without_a_request(self):
+        for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+            environment = {"GH_TOKEN": "cli-token", name: "invalid-token\n"}
+            with (
+                self.subTest(name=name),
+                patch.dict("os.environ", environment, clear=True),
+                patch("oss_sweep.github.build_opener") as build_opener,
+            ):
+                client = GitHubClient()
+                build_opener.return_value.open.return_value = FakeResponse(b"{}")
+
+                with self.assertRaises(GitHubError) as caught:
+                    client.get("/search/repositories")
+
+                self.assertEqual(str(caught.exception), f"{name} contains invalid characters")
+                build_opener.return_value.open.assert_not_called()
+
     def test_transport_redacts_credential_urls_and_raw_error_messages(self):
         with patch.dict("os.environ", {"GITHUB_TOKEN": "secret-github-key"}, clear=True):
             client = GitHubClient()

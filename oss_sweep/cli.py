@@ -817,7 +817,9 @@ def _selection_options(parser):
 
 def _parser():
     parser = argparse.ArgumentParser(prog="oss-sweep", description="Budgeted AI maintenance proposals for open source.",
-        epilog="New here? Try: python -m oss_sweep demo\nThen: python -m oss_sweep init   and   python -m oss_sweep doctor",
+        epilog=("New here? Try: python -m oss_sweep demo\n"
+                "Then: python -m oss_sweep init   and   python -m oss_sweep doctor\n\n"
+                "GitHub reads use GITHUB_TOKEN first. If it is unset or empty, they use GH_TOKEN."),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=Path("oss-sweep.toml"))
     parser.add_argument("--state-dir", type=Path, default=Path(".oss-sweep"))
