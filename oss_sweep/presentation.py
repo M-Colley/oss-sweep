@@ -398,8 +398,18 @@ def render(data: dict) -> str:
     elif status in ("issues_scanned", "issues_prepared"):
         lines = ["GitHub issue inventory" + (" and task preparation" if status == "issues_prepared" else "") + ". Zero model calls."]
         lines.append(f"Issues read: {_number(data.get('issues_seen', 0))}; task(s) in this batch: {len(data.get('tasks', []))}.")
+        checks = data.get("assignment_checks", {})
         if data.get("deferred_issues"):
-            lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
+            if checks.get("continuations"):
+                lines.append(f"Deferred by the cached assignment check limit: {_number(data['deferred_issues'])}.")
+            else:
+                lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
+        if data.get("skip_assigned"):
+            lines.append("Assignment filter enabled. Tasks require a known, unassigned issue.")
+        if checks:
+            lines.append(f"Cached assignment checks: {_number(checks['made'])} of {_number(checks['limit'])}.")
+            if checks["continuations"]:
+                lines.append("Commands for later issues are in the manifest or --json output.")
         for scan in data.get("repositories", []):
             lines.append(_text(scan.get("repository")) + f": {_number(scan.get('returned', 0))} issue(s); " +
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))

@@ -100,6 +100,8 @@ Pages are checkpointed in a local SQLite catalog under the selected state direct
 
 Issue inventories and preparation reports show the assignment status from GitHub or the cached record. The JSON `assignees` field includes the total and up to ten public logins. A total of zero means the issue was unassigned when read. A `null` field means the assignment is unknown, including older cache records without this information.
 
+`--skip-assigned` with `--prepare` or `--enqueue` skips issues with assignees or unknown assignment status before taking a source snapshot or queuing a task. Skips leave task slots available. Live scans use the inventory record. Cached runs recheck current issue state, labels and assignees even when reusing a saved task. The lookup budget is five checks per `--max-tasks` slot, up to 1,000 per invocation. On exhaustion, the manifest's `assignment_checks.continuations` contains commands scoped to later issue numbers. If no tasks were prepared, the first continuation is also the suggested next command.
+
 `--from-cache` considers all matching local issue records without enumeration HTTP calls; the live scan's `--limit` does not truncate this cached preparation. New task preparation re-fetches current issue state/labels and can read comments/source, skipping issues that no longer match. This is not a fully offline preparation mode.
 
 Repeated `--prepare` batches skip previously prepared issues, advancing to later work. `--enqueue` can reuse and queue prepared tasks that have not yet been enqueued without rebuilding their source context. Such tasks keep their original issue/source snapshot; a comment update does not automatically create another job. Use `--refresh` explicitly to regenerate context and pin source again.
