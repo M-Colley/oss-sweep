@@ -27,6 +27,7 @@ class _NoRedirect(HTTPRedirectHandler):
 
 PR_REFERENCE_PAGE_SIZE = 25
 MAX_PR_REFERENCE_PAGES = 3
+MAX_ISSUE_BODY_PR_REFERENCES = 5
 
 _LINKED_PR_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String) {
@@ -36,6 +37,8 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
     isDisabled
     issue(number: $number) {
       url
+      bodyHTML
+      author { login }
       closedByPullRequestsReferences(first: 1, includeClosedPrs: false) {
         nodes {
           number
@@ -72,7 +75,38 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
 """
 
 
-class _IssueWorkLink(HTMLParser):
+class _BodyLinks(HTMLParser):
+    """Visit visible links with their preceding text in the current block."""
+
+    _negation = re.compile(r"(?:\b(?:no|not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
+    _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
+    _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self):
+        super().__init__()
+        self.prefix = ""
+        self.quoted = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._quoted:
+            self.quoted.append(tag)
+        if self.quoted or tag in self._boundary:
+            self.prefix = ""
+        elif tag == "a":
+            self.visit_link(dict(attrs))
+
+    def handle_endtag(self, tag):
+        if self.quoted and self.quoted[-1] == tag:
+            self.quoted.pop()
+        if tag in self._boundary or tag == "a":
+            self.prefix = ""
+
+    def handle_data(self, data):
+        if not self.quoted:
+            self.prefix = (self.prefix + data)[-200:]
+
+
+class _IssueWorkLink(_BodyLinks):
     """Recognize a claim attached to an issue link in the current PR description."""
 
     _action = (r"\b(?:fix(?:es|ed|ing| for)?|(?:re)?solv(?:e|es|ed|ing)|"
@@ -81,16 +115,11 @@ class _IssueWorkLink(HTMLParser):
     _claim = re.compile(_action + r"\s+" + _suffix, re.IGNORECASE)
     _claim_with_colon = re.compile(_action + r"(?:\s*:\s*|\s+)" + _suffix, re.IGNORECASE)
     _title_action = re.compile(r"^" + _action + r"\b", re.IGNORECASE)
-    _negation = re.compile(r"(?:\b(?:not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
-    _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
-    _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
 
     def __init__(self, issue_url, *, allow_colon=False):
         super().__init__()
         self.issue_url = issue_url.casefold()
         self.claim = self._claim_with_colon if allow_colon else self._claim
-        self.prefix = ""
-        self.quoted = []
         self.found = False
 
     @classmethod
@@ -102,26 +131,47 @@ class _IssueWorkLink(HTMLParser):
         return (summary != title and cls._title_action.match(summary) is not None
                 and cls._negation.search(summary) is None)
 
-    def handle_starttag(self, tag, attrs):
-        if tag in self._quoted:
-            self.quoted.append(tag)
-        if self.quoted or tag in self._boundary:
-            self.prefix = ""
-        elif tag == "a":
-            href = dict(attrs).get("href") or ""
-            claim = self.claim.search(self.prefix)
-            if href.casefold() == self.issue_url and claim and not self._negation.search(self.prefix[:claim.start()]):
-                self.found = True
+    def visit_link(self, attrs):
+        href = attrs.get("href") or ""
+        claim = self.claim.search(self.prefix)
+        if href.casefold() == self.issue_url and claim and not self._negation.search(self.prefix[:claim.start()]):
+            self.found = True
 
-    def handle_endtag(self, tag):
-        if self.quoted and self.quoted[-1] == tag:
-            self.quoted.pop()
-        if tag in self._boundary or tag == "a":
-            self.prefix = ""
 
-    def handle_data(self, data):
-        if not self.quoted:
-            self.prefix = (self.prefix + data)[-200:]
+class _IssueBodyPullRequests(_BodyLinks):
+    """Collect resolved same-repository PR references from the current issue body."""
+
+    _claim = re.compile(
+        r"\b(?:(?:fix|patch|solution)\s+(?:(?:is|was)\s+)?"
+        r"(?:proposed|implemented|available)\s+in|(?:fixed|resolved|addressed)\s+(?:in|by))\s*$",
+        re.IGNORECASE,
+    )
+
+    _not_claim = re.compile(
+        r"\b(?:no\s+(?:fix|patch|solution)\s+(?:(?:is|was)\s+)?(?:proposed|implemented|available)\s+in"
+        r"|(?:not|never)\s+(?:fix(?:es|ed)?|address(?:es|ed)?|resolv(?:e|es|ed))"
+        r"(?:\s+(?:in|by))?)\s*$", re.IGNORECASE,
+    )
+
+    def __init__(self, repo):
+        super().__init__()
+        self.url = re.compile(rf"https://github\.com/{re.escape(repo)}/pull/([1-9][0-9]{{0,9}})", re.IGNORECASE)
+        self.references = {}
+
+    def visit_link(self, attrs):
+        if attrs.get("data-hovercard-type") != "pull_request" or self._not_claim.search(self.prefix):
+            return
+        matched = self.url.fullmatch(attrs.get("href") or "")
+        if not matched:
+            return
+        number = int(matched[1])
+        if number > 2**31 - 1:
+            return
+        claim = self._claim.search(self.prefix)
+        proposed = bool(claim and not self._negation.search(self.prefix[:claim.start()]))
+        self.references[number] = proposed or self.references.get(number, False)
+        if len(self.references) > MAX_ISSUE_BODY_PR_REFERENCES:
+            raise GitHubError("Issue description exceeds the pull request lookup limit; inspect its links manually")
 
 
 def validate_repo(repo: str) -> str:
@@ -469,6 +519,10 @@ class GitHubClient:
                         return linked_pr["url"], None
                     if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
                         merged = linked_pr
+                if after is None:
+                    linked_url = self._open_issue_body_pull_request(repo, issue)
+                    if linked_url:
+                        return linked_url, None
                 page = timeline["pageInfo"]
                 if page["hasNextPage"] is False:
                     return None, merged
@@ -481,6 +535,29 @@ class GitHubClient:
             except (AssertionError, AttributeError, KeyError, TypeError, ValueError):
                 raise GitHubError("GitHub did not provide verifiable public pull request link data") from None
         raise GitHubError("GitHub pull request reference search reached its page limit; inspect open pull requests manually")
+
+    def _open_issue_body_pull_request(self, repo, issue):
+        links = _IssueBodyPullRequests(repo)
+        links.feed(issue["bodyHTML"])
+        links.close()
+        reporter = (issue["author"] or {}).get("login")
+        for number, proposed in links.references.items():
+            if not proposed and not reporter:
+                continue
+            pr = self.get(f"/repos/{repo}/pulls/{number}")
+            url = f"https://github.com/{repo}/pull/{number}"
+            destination = pr["base"]["repo"]
+            if (type(pr["number"]) is not int or pr["number"] != number
+                    or pr["html_url"].casefold() != url.casefold()
+                    or destination["full_name"].casefold() != repo.casefold()
+                    or destination["private"] is not False
+                    or pr["state"] not in ("open", "closed")):
+                raise ValueError
+            author = (pr["user"] or {}).get("login")
+            same_author = isinstance(reporter, str) and isinstance(author, str) and reporter.casefold() == author.casefold()
+            if pr["state"] == "open" and (proposed or same_author):
+                return url
+        return None
 
     @staticmethod
     def _linked_timeline_pull_request(event, repo, issue_url):

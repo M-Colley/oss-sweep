@@ -34,12 +34,22 @@ class FakeResponse(io.BytesIO):
     status = 200
 
 
-def pull_request_link_response(closing=(), timeline=(), next_cursor=None):
+def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="", reporter=None):
     return {"data": {"repository": {"isPrivate": False, "isArchived": False, "isDisabled": False,
-                "issue": {"url": f"https://github.com/{REPOSITORY}/issues/7",
+                "issue": {"url": f"https://github.com/{REPOSITORY}/issues/7", "bodyHTML": body,
+                          "author": {"login": reporter} if reporter else None,
                           "closedByPullRequestsReferences": {"nodes": list(closing)},
                           "timelineItems": {"nodes": list(timeline), "pageInfo": {
                               "hasNextPage": next_cursor is not None, "endCursor": next_cursor}}}}}}
+
+
+def pull_reference(number, repo=REPOSITORY):
+    return f'<a data-hovercard-type="pull_request" href="https://github.com/{repo}/pull/{number}">#{number}</a>'
+
+
+def pull_response(number, reporter, state="open"):
+    return {"number": number, "html_url": f"https://github.com/{REPOSITORY}/pull/{number}", "state": state,
+            "user": {"login": reporter}, "base": {"repo": METADATA}}
 
 
 def cross_reference(body_html, number=19, state="OPEN", repository=REPOSITORY,
@@ -113,6 +123,59 @@ class GitHubIssuesTests(unittest.TestCase):
         ]) as request:
             self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["after"], "next-page")
+
+    def test_issue_description_checks_a_reporters_open_pr(self):
+        client = GitHubClient()
+        body = f"<p>{pull_reference(12)} compares the centroid channels and returns the expected result.</p>"
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body, reporter="Writer")):
+            with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
+                self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7),
+                                 f"https://github.com/{REPOSITORY}/pull/12")
+            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+
+    def test_issue_description_checks_an_explicit_proposed_fix_by_another_author(self):
+        client = GitHubClient()
+        body = f"<p>A fix is proposed in {pull_reference(12)}.</p>"
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body)):
+            with patch.object(client, "get", return_value=pull_response(12, "another-author")):
+                self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7),
+                                 f"https://github.com/{REPOSITORY}/pull/12")
+
+    def test_issue_description_ignores_closed_quoted_and_unrelated_references(self):
+        client = GitHubClient()
+        body = (
+            f"<blockquote>A fix is proposed in {pull_reference(11)}.</blockquote>"
+            f"<p>A fix is proposed in {pull_reference(12, 'other/project')}.</p>"
+            f"<p>No fix is proposed in {pull_reference(16)}.</p>"
+            f"<p>It was not resolved by {pull_reference(17)}.</p>"
+            f"<p>A fix is proposed in {pull_reference(14)}.</p>"
+            f"<p>See {pull_reference(13)} for context.</p>"
+            f'<p>See <a href="https://github.com/{REPOSITORY}/pull/15">this link</a>.</p>'
+        )
+        first = pull_request_link_response(body=body, reporter="writer", next_cursor="more")
+        second = pull_request_link_response(body=body, reporter="writer")
+        with patch.object(client, "_request_json", side_effect=[first, second]):
+            with patch.object(client, "get", side_effect=[
+                pull_response(14, "writer", state="closed"),
+                pull_response(13, "another-author"),
+            ]) as get:
+                self.assertIsNone(client.open_linked_pull_request(REPOSITORY, 7))
+            self.assertEqual([call.args[0] for call in get.call_args_list],
+                             [f"/repos/{REPOSITORY}/pulls/14", f"/repos/{REPOSITORY}/pulls/13"])
+
+    def test_issue_description_checks_pr_identity_and_defers_excess_links(self):
+        client = GitHubClient()
+        body = f"<p>A fix is proposed in {pull_reference(12)}.</p>"
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body)):
+            with patch.object(client, "get", return_value=pull_response(13, "writer")):
+                with self.assertRaisesRegex(GitHubError, "verifiable public pull request link data"):
+                    client.open_linked_pull_request(REPOSITORY, 7)
+        body = " ".join(pull_reference(number) for number in range(11, 17))
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body)):
+            with patch.object(client, "get") as get:
+                with self.assertRaisesRegex(GitHubError, "exceeds the pull request lookup limit"):
+                    client.open_linked_pull_request(REPOSITORY, 7)
+                get.assert_not_called()
 
     def test_incomplete_pull_request_reference_search_does_not_clear_issue(self):
         client = GitHubClient()
