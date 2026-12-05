@@ -1,7 +1,8 @@
-"""Bounded, read-only GitHub REST access. Never executes repository contents."""
+"""Bounded, read-only GitHub access. Never executes repository contents."""
 
 import base64
 from datetime import datetime
+from html.parser import HTMLParser
 from http.client import HTTPException
 import json
 import os
@@ -22,6 +23,155 @@ class GitHubError(RuntimeError):
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+PR_REFERENCE_PAGE_SIZE = 25
+MAX_PR_REFERENCE_PAGES = 3
+MAX_ISSUE_BODY_PR_REFERENCES = 5
+
+_LINKED_PR_QUERY = """
+query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    isPrivate
+    isArchived
+    isDisabled
+    issue(number: $number) {
+      url
+      bodyHTML
+      author { login }
+      closedByPullRequestsReferences(first: 1, includeClosedPrs: false) {
+        nodes {
+          number
+          state
+          url
+          repository { nameWithOwner isPrivate }
+        }
+      }
+      timelineItems(first: $limit, after: $after, itemTypes: [CROSS_REFERENCED_EVENT]) {
+        nodes {
+          __typename
+          ... on CrossReferencedEvent {
+            isCrossRepository
+            source {
+              __typename
+              ... on PullRequest {
+                number
+                state
+                url
+                title
+                bodyHTML
+                baseRefName
+                mergedAt
+                repository { nameWithOwner isPrivate }
+              }
+            }
+          }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
+
+class _BodyLinks(HTMLParser):
+    """Visit visible links with their preceding text in the current block."""
+
+    _negation = re.compile(r"(?:\b(?:no|not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
+    _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
+    _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self):
+        super().__init__()
+        self.prefix = ""
+        self.quoted = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._quoted:
+            self.quoted.append(tag)
+        if self.quoted or tag in self._boundary:
+            self.prefix = ""
+        elif tag == "a":
+            self.visit_link(dict(attrs))
+
+    def handle_endtag(self, tag):
+        if self.quoted and self.quoted[-1] == tag:
+            self.quoted.pop()
+        if tag in self._boundary or tag == "a":
+            self.prefix = ""
+
+    def handle_data(self, data):
+        if not self.quoted:
+            self.prefix = (self.prefix + data)[-200:]
+
+
+class _IssueWorkLink(_BodyLinks):
+    """Recognize a claim attached to an issue link in the current PR description."""
+
+    _action = (r"\b(?:fix(?:es|ed|ing| for)?|(?:re)?solv(?:e|es|ed|ing)|"
+               r"address(?:es|ed|ing)?|clos(?:e|es|ed|ing)|implement(?:s|ed|ing)?)")
+    _suffix = r"(?:(?:the\s+)?issue\s+)?$"
+    _claim = re.compile(_action + r"\s+" + _suffix, re.IGNORECASE)
+    _claim_with_colon = re.compile(_action + r"(?:\s*:\s*|\s+)" + _suffix, re.IGNORECASE)
+    _title_action = re.compile(r"^" + _action + r"\b", re.IGNORECASE)
+
+    def __init__(self, issue_url, *, allow_colon=False):
+        super().__init__()
+        self.issue_url = issue_url.casefold()
+        self.claim = self._claim_with_colon if allow_colon else self._claim
+        self.found = False
+
+    @classmethod
+    def title_claims_issue(cls, title, issue_number):
+        if not isinstance(title, str) or len(title) > 256:
+            return False
+        title = title.strip()
+        summary = title.removesuffix(f" (#{issue_number})")
+        return (summary != title and cls._title_action.match(summary) is not None
+                and cls._negation.search(summary) is None)
+
+    def visit_link(self, attrs):
+        href = attrs.get("href") or ""
+        claim = self.claim.search(self.prefix)
+        if href.casefold() == self.issue_url and claim and not self._negation.search(self.prefix[:claim.start()]):
+            self.found = True
+
+
+class _IssueBodyPullRequests(_BodyLinks):
+    """Collect resolved same-repository PR references from the current issue body."""
+
+    _claim = re.compile(
+        r"\b(?:(?:fix|patch|solution)\s+(?:(?:is|was)\s+)?"
+        r"(?:proposed|implemented|available)\s+in|(?:fixed|resolved|addressed)\s+(?:in|by))\s*$",
+        re.IGNORECASE,
+    )
+
+    _not_claim = re.compile(
+        r"\b(?:no\s+(?:fix|patch|solution)\s+(?:(?:is|was)\s+)?(?:proposed|implemented|available)\s+in"
+        r"|(?:not|never)\s+(?:fix(?:es|ed)?|address(?:es|ed)?|resolv(?:e|es|ed))"
+        r"(?:\s+(?:in|by))?)\s*$", re.IGNORECASE,
+    )
+
+    def __init__(self, repo):
+        super().__init__()
+        self.url = re.compile(rf"https://github\.com/{re.escape(repo)}/pull/([1-9][0-9]{{0,9}})", re.IGNORECASE)
+        self.references = {}
+
+    def visit_link(self, attrs):
+        if attrs.get("data-hovercard-type") != "pull_request" or self._not_claim.search(self.prefix):
+            return
+        matched = self.url.fullmatch(attrs.get("href") or "")
+        if not matched:
+            return
+        number = int(matched[1])
+        if number > 2**31 - 1:
+            return
+        claim = self._claim.search(self.prefix)
+        proposed = bool(claim and not self._negation.search(self.prefix[:claim.start()]))
+        self.references[number] = proposed or self.references.get(number, False)
+        if len(self.references) > MAX_ISSUE_BODY_PR_REFERENCES:
+            raise GitHubError("Issue description exceeds the pull request lookup limit; inspect its links manually")
 
 
 def validate_repo(repo: str) -> str:
@@ -49,6 +199,17 @@ def _integer(value, name, minimum=0, maximum=2**63 - 1):
     return value
 
 
+def _public_pull_request_url(pr):
+    if pr["repository"]["isPrivate"] is not False:
+        raise ValueError
+    repository = validate_repo(pr["repository"]["nameWithOwner"])
+    number = _integer(pr["number"], "Pull request number", 1)
+    url = f"https://github.com/{repository}/pull/{number}"
+    if pr["url"].casefold() != url.casefold():
+        raise ValueError
+    return url
+
+
 def _issue_text(value, name, maximum, *, multiline=False):
     if not isinstance(value, str) or any(ord(char) < 32 and (not multiline or char not in "\n\r\t") or ord(char) == 127 for char in value):
         raise GitHubError(f"Malformed {name} text")
@@ -59,13 +220,13 @@ def _issue_text(value, name, maximum, *, multiline=False):
     return value[:maximum], len(value) > maximum
 
 
-def _issue_date(value):
+def _issue_date(value, name="issue timestamp"):
     if not isinstance(value, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", value):
-        raise GitHubError("Malformed issue timestamp")
+        raise GitHubError(f"Malformed {name}")
     try:
         datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
-        raise GitHubError("Malformed issue timestamp") from None
+        raise GitHubError(f"Malformed {name}") from None
     return value
 
 
@@ -134,7 +295,7 @@ class GitHubClient:
     def __init__(self):
         self._opener = build_opener(_NoRedirect())
 
-    def _get_json(self, path: str, params: dict | None = None):
+    def _request_json(self, path: str, params: dict | None = None, *, payload: dict | None = None):
         if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
             raise ValueError("Invalid API path")
         url = "https://api.github.com" + path
@@ -143,12 +304,18 @@ class GitHubClient:
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "oss-sweep/0.1",
                    "X-GitHub-Api-Version": "2022-11-28"}
         token = os.environ.get("GITHUB_TOKEN")
+        request_data = None
+        if payload is not None:
+            if not token:
+                raise GitHubError("Set GITHUB_TOKEN to check GitHub's issue pull request links")
+            headers["Content-Type"] = "application/json"
+            request_data = json.dumps(payload).encode("utf-8")
         if token:
             if any(char.isspace() or not 33 <= ord(char) <= 126 for char in token):
                 raise GitHubError("GITHUB_TOKEN contains invalid characters")
             headers["Authorization"] = f"Bearer {token}"
         try:
-            with self._opener.open(Request(url, headers=headers), timeout=30) as response:
+            with self._opener.open(Request(url, data=request_data, headers=headers), timeout=30) as response:
                 data = response.read(MAX_RESPONSE_BYTES + 1)
         except HTTPError as error:
             retry = (error.headers or {}).get("Retry-After")
@@ -176,14 +343,14 @@ class GitHubClient:
         return result
 
     def get(self, path: str, params: dict | None = None) -> dict:
-        result = self._get_json(path, params)
+        result = self._request_json(path, params)
         if not isinstance(result, dict):
             raise GitHubError("Expected a GitHub JSON object")
         return result
 
     def get_list(self, path: str, params: dict | None = None) -> list:
         """Read a REST array without changing get()'s object-only contract."""
-        result = self._get_json(path, params)
+        result = self._request_json(path, params)
         if not isinstance(result, list):
             raise GitHubError("Expected a GitHub JSON array")
         return result
@@ -305,6 +472,128 @@ class GitHubClient:
         if result["number"] != number:
             raise GitHubError("Issue response does not match the requested number")
         return result
+
+    def open_linked_pull_request(self, repo: str, number: int) -> str | None:
+        """Return an open closing PR or a verified same-repository work reference."""
+        open_pr, _ = self.linked_work_pull_requests(repo, number)
+        return open_pr
+
+    def linked_work_pull_requests(self, repo: str, number: int) -> tuple[str | None, dict | None]:
+        """Find an open claim, or the newest merged claim from the issue timeline."""
+        owner, name = validate_repo(repo).split("/")
+        _integer(number, "Issue number", 1, 2**31 - 1)
+        issue_url = f"https://github.com/{repo}/issues/{number}"
+        after, seen_cursors = None, set()
+        merged = None
+        for _ in range(MAX_PR_REFERENCE_PAGES):
+            result = self._request_json("/graphql", payload={
+                "query": _LINKED_PR_QUERY,
+                "variables": {"owner": owner, "name": name, "number": number,
+                              "limit": PR_REFERENCE_PAGE_SIZE, "after": after},
+            })
+            if not isinstance(result, dict) or result.get("errors"):
+                raise GitHubError("GitHub could not verify the issue's pull request links")
+            try:
+                repository = result["data"]["repository"]
+                if any(repository[key] is not False for key in ("isPrivate", "isArchived", "isDisabled")):
+                    raise ValueError
+                issue = repository["issue"]
+                if issue["url"].casefold() != issue_url.casefold():
+                    raise ValueError
+                closing = issue["closedByPullRequestsReferences"]["nodes"]
+                if not isinstance(closing, list) or len(closing) > 1:
+                    raise ValueError
+                if closing:
+                    if closing[0]["state"] != "OPEN":
+                        raise ValueError
+                    return _public_pull_request_url(closing[0]), None
+                timeline = issue["timelineItems"]
+                nodes = timeline["nodes"]
+                if not isinstance(nodes, list) or len(nodes) > PR_REFERENCE_PAGE_SIZE:
+                    raise ValueError
+                for event in nodes:
+                    linked_pr = self._linked_timeline_pull_request(event, repo, issue_url)
+                    if linked_pr is None:
+                        continue
+                    if linked_pr["state"] == "OPEN":
+                        return linked_pr["url"], None
+                    if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
+                        merged = linked_pr
+                if after is None:
+                    linked_url = self._open_issue_body_pull_request(repo, issue)
+                    if linked_url:
+                        return linked_url, None
+                page = timeline["pageInfo"]
+                if page["hasNextPage"] is False:
+                    return None, merged
+                after = page["endCursor"]
+                if page["hasNextPage"] is not True or not isinstance(after, str) or not 0 < len(after) <= 500:
+                    raise ValueError
+                if after in seen_cursors:
+                    raise ValueError
+                seen_cursors.add(after)
+            except (AssertionError, AttributeError, KeyError, TypeError, ValueError):
+                raise GitHubError("GitHub did not provide verifiable public pull request link data") from None
+        raise GitHubError("GitHub pull request reference search reached its page limit; inspect open pull requests manually")
+
+    def _open_issue_body_pull_request(self, repo, issue):
+        links = _IssueBodyPullRequests(repo)
+        links.feed(issue["bodyHTML"])
+        links.close()
+        reporter = (issue["author"] or {}).get("login")
+        for number, proposed in links.references.items():
+            if not proposed and not reporter:
+                continue
+            pr = self.get(f"/repos/{repo}/pulls/{number}")
+            url = f"https://github.com/{repo}/pull/{number}"
+            destination = pr["base"]["repo"]
+            if (type(pr["number"]) is not int or pr["number"] != number
+                    or pr["html_url"].casefold() != url.casefold()
+                    or destination["full_name"].casefold() != repo.casefold()
+                    or destination["private"] is not False
+                    or pr["state"] not in ("open", "closed")):
+                raise ValueError
+            author = (pr["user"] or {}).get("login")
+            same_author = isinstance(reporter, str) and isinstance(author, str) and reporter.casefold() == author.casefold()
+            if pr["state"] == "open" and (proposed or same_author):
+                return url
+        return None
+
+    @staticmethod
+    def _linked_timeline_pull_request(event, repo, issue_url):
+        if event["__typename"] != "CrossReferencedEvent" or type(event["isCrossRepository"]) is not bool:
+            raise ValueError
+        if event["isCrossRepository"]:
+            return None
+        pr = event["source"]
+        if pr["__typename"] == "Issue":
+            return None
+        if pr["__typename"] != "PullRequest" or pr["state"] not in ("OPEN", "CLOSED", "MERGED"):
+            raise ValueError
+        if pr["state"] == "CLOSED":
+            return None
+        is_merged = pr["state"] == "MERGED"
+        try:
+            url = _public_pull_request_url(pr)
+            if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
+                raise ValueError
+            work_link = _IssueWorkLink(issue_url, allow_colon=is_merged)
+            work_link.feed(pr["bodyHTML"])
+            work_link.close()
+            issue_number = issue_url.rsplit("/", 1)[1]
+            if not (work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)):
+                return None
+            linked = {"state": pr["state"], "url": url}
+            if is_merged:
+                base, truncated = _issue_text(pr["baseRefName"], "pull request base branch", 255)
+                if not base or truncated:
+                    raise ValueError
+                linked.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
+            return linked
+        except (AssertionError, AttributeError, GitHubError, KeyError, TypeError, ValueError):
+            if not is_merged:
+                raise
+            return None
 
     def issue_comments(self, repo: str, number: int, limit=5, *, comments_total=None) -> dict:
         """Sample earliest comments, checking their count against known metadata."""

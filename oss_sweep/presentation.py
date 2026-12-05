@@ -387,6 +387,8 @@ def render(data: dict) -> str:
         lines.append(f"Issues read: {_number(data.get('issues_seen', 0))}; task(s) in this batch: {len(data.get('tasks', []))}.")
         if data.get("deferred_issues"):
             lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
+            if data.get("preparation_resume_command"):
+                lines.append("  Continue preparation with " + _text(data["preparation_resume_command"], 2000))
         for scan in data.get("repositories", []):
             lines.append(_text(scan.get("repository")) + f": {_number(scan.get('returned', 0))} issue(s); " +
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
@@ -407,6 +409,17 @@ def render(data: dict) -> str:
             lines.append("Additional task paths are in the manifest and --json output.")
         if data.get("skipped"):
             lines.append(f"Reused/skipped existing or out-of-scope work: {len(data['skipped'])}; details are in the manifest or --json output.")
+            linked = [item for item in data["skipped"] if item.get("pull_request")]
+            for item in linked[:_LIST_LIMIT]:
+                lines.append("  Skipped " + _text(item["repository"]) + " #" + _number(item["issue"]) +
+                             " because GitHub linked the open PR " + _text(item["pull_request"]) + ".")
+        merged = data.get("merged_pull_requests", [])
+        if merged:
+            lines.append("Merged PRs claim work on " + _number(len(merged)) + " issue(s). Verify the current behavior before starting a patch.")
+            for item in merged[:_LIST_LIMIT]:
+                lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " | " +
+                             _text(item["pull_request"]) + " merged into " + _text(item["base_branch"]) +
+                             " on " + _text(item["merged_at"][:10]) + ".")
         for failure in data.get("failures", [])[:_LIST_LIMIT]:
             lines.append("Could not prepare/read " + _text(failure.get("repository")) +
                          (" #" + _number(failure["issue"]) if "issue" in failure else "") + ": " + _text(failure.get("error")))

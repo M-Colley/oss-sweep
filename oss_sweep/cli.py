@@ -431,19 +431,34 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         raise ValueError("Select at most 100 positive --issue numbers")
     if args.refresh and not (args.prepare or args.enqueue):
         raise ValueError("Use --refresh with --prepare or --enqueue")
+    if args.skip_linked_prs and not (args.prepare or args.enqueue):
+        raise ValueError("Use --skip-linked-prs with --prepare or --enqueue")
+    if args.after_issue and not (args.from_cache and (args.prepare or args.enqueue)):
+        raise ValueError("Use --after-issue with --from-cache and --prepare or --enqueue")
     labels = list(dict.fromkeys(label.strip() for value in args.label for label in value.split(",")))
     if len(labels) > 30 or any(not label or len(label) > 100 or any(ord(char) < 32 for char in label) for label in labels):
         raise ValueError("Use at most 30 nonempty label names of up to 100 characters")
     selection = SimpleNamespace(**vars(args))
     selection.limit = args.repo_limit
     repositories = _selected_repositories(selection)
+    after_repo, after_number = None, 0
+    if args.after_issue:
+        marker, separator, number = args.after_issue.rpartition("#")
+        if not separator or not re.fullmatch(r"[1-9][0-9]{0,18}", number):
+            raise ValueError("--after-issue must be a selected owner/name followed by # and an issue number")
+        after_repo = next((repo for repo in repositories if repo.casefold() == marker.casefold()), None)
+        if after_repo is None:
+            raise ValueError("--after-issue must name a selected repository")
+        after_number = int(number)
+        repositories = repositories[repositories.index(after_repo):]
     catalog_path = state / "issues.sqlite3"
     if args.from_cache and not catalog_path.is_file():
         raise ValueError("No cached issues. Run: python -m oss_sweep issues REPO --all")
     catalog = (IssueCatalog(catalog_path, read_only=args.dry_run) if catalog_path.is_file() or not args.dry_run else None)
     client = GitHubClient()
-    scans, events, skipped, failures = [], [], [], []
+    scans, events, skipped, failures, merged_prs = [], [], [], [], []
     slots, deferred = args.max_tasks, 0
+    last_attempt = None
     for repository in repositories:
         try:
             scope = IssueCatalog.scope(repository, args.state, labels)
@@ -461,6 +476,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     catalog.save_page(repository, records, scope, cursor)
             if args.from_cache:
                 records = list(catalog.records(repository, args.state, labels, args.issue))
+                if repository == after_repo:
+                    records = [record for record in records if record["number"] > after_number]
                 scan = {"repository": repository, "returned": len(records), "from_cache": True,
                         "complete": False, "coverage": "Cached records only; current GitHub state and full coverage are not verified."}
             elif args.issue:
@@ -492,6 +509,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             if not (args.prepare or args.enqueue):
                 continue
             source = IssueSource(client, repository)
+            if args.skip_linked_prs:
+                records.sort(key=lambda issue: issue["number"])
             for record in records:
                 number = record["number"]
                 previous = catalog.prepared(repository, number) if catalog else None
@@ -510,6 +529,22 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     deferred += 1
                     continue
                 slots -= 1
+                last_attempt = f"{repository}#{number}"
+                if args.skip_linked_prs:
+                    try:
+                        linked_pr, merged_pr = client.linked_work_pull_requests(repository, number)
+                    except (GitHubError, ValueError) as error:
+                        failures.append({"repository": repository, "issue": number, "error": str(error)})
+                        continue
+                    if linked_pr:
+                        skipped.append({"repository": repository, "issue": number,
+                                        "reason": "An open pull request links to work on this issue",
+                                        "pull_request": linked_pr})
+                        continue
+                    if merged_pr:
+                        merged_prs.append({"repository": repository, "issue": number,
+                                           "pull_request": merged_pr["url"], "base_branch": merged_pr["base_branch"],
+                                           "merged_at": merged_pr["merged_at"]})
                 try:
                     reused = previous is not None and not args.refresh
                     if reused:
@@ -558,6 +593,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         ["export-task", events[0]["task"]] if events and not args.dry_run else
         ["issues", *repositories, "--state", args.state, "--from-cache", "--prepare", "--max-tasks", str(args.max_tasks)])
     if not args.enqueue and not (events and not args.dry_run):
+        if args.skip_linked_prs:
+            next_arguments += ["--skip-linked-prs"]
         for label in labels:
             next_arguments += ["--label", label]
         for number in args.issue:
@@ -565,7 +602,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     if args.dry_run:
         next_arguments = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit), "--state", args.state,
                                            "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
-        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh"):
+        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_linked_prs"):
             if getattr(args, name):
                 next_arguments += ["--" + name.replace("_", "-")]
         if not args.all:
@@ -579,12 +616,31 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             next_arguments += ["--file", path]
         if args.out:
             next_arguments += ["--out", str(args.out.resolve())]
+        if args.after_issue:
+            next_arguments += ["--after-issue", args.after_issue]
+    preparation_resume = None
+    if deferred and last_attempt and args.skip_linked_prs and not args.dry_run:
+        resume_args = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit),
+                                        "--state", args.state, "--from-cache", "--after-issue", last_attempt,
+                                        "--max-tasks", str(args.max_tasks), "--comments", str(args.comments),
+                                        "--skip-linked-prs", "--enqueue" if args.enqueue else "--prepare"]
+        if args.refresh:
+            resume_args += ["--refresh"]
+        for flag, values in (("--label", labels), ("--issue", args.issue), ("--file", args.file)):
+            for value in values:
+                resume_args += [flag, str(value)]
+        preparation_resume = _command_text(resume_args)
+        if not events:
+            next_arguments = resume_args
     result = {"status": "issues_prepared" if args.prepare or args.enqueue else "issues_scanned",
               "repositories": scans, "tasks": events, "skipped": skipped, "failures": failures,
+              "merged_pull_requests": merged_prs,
               "deferred_issues": deferred,
               "issues_seen": sum(scan["returned"] for scan in scans), "dry_run": args.dry_run,
               "queued": args.enqueue and not args.dry_run, "calls_made": 0, "using_default_limits": using_default_limits,
               "next_command": _command_text(next_arguments)}
+    if preparation_resume:
+        result["preparation_resume_command"] = preparation_resume
     if not args.dry_run:
         result["catalog"] = str(catalog_path)
         result["manifest"] = str((args.out or state / "issues" / f"{uuid4().hex[:12]}.json").resolve())
@@ -880,10 +936,13 @@ def _parser():
     issues.add_argument("--issue", type=int, action="append", default=[], help="Select an issue number directly; repeat for several")
     issues.add_argument("--prepare", action="store_true", help="Prepare bounded tasks for model review after scanning")
     issues.add_argument("--enqueue", action="store_true", help="Prepare tasks and add them to the budgeted worker queue")
+    issues.add_argument("--skip-linked-prs", action="store_true",
+                        help="Skip issues with an open pull request linked to the work (requires GITHUB_TOKEN)")
     issues.add_argument("--max-tasks", type=int, default=20, help="Maximum preparation/enqueue attempts across repositories (1–1000)")
     issues.add_argument("--comments", type=int, default=3, help="Include up to this many comments per prepared issue (0–5)")
     issues.add_argument("--file", action="append", default=[], help="Explicit source file; otherwise use mentioned files and bounded source selection")
     issues.add_argument("--from-cache", action="store_true", help="Use cached issues without another backlog enumeration")
+    issues.add_argument("--after-issue", metavar="REPO#NUMBER", help="Continue cached preparation after this issue")
     issues.add_argument("--resume", action="store_true", help="Continue the saved scan for the same state/label filters")
     issues.add_argument("--refresh", action="store_true", help="Explicitly regenerate previously prepared issue work")
     issues.add_argument("--max-pages", type=int, default=100, help="Maximum GitHub issue pages per repository this run (1–100)")
