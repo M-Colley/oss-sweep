@@ -43,10 +43,10 @@ def pull_request_link_response(closing=(), timeline=(), next_cursor=None):
 
 
 def cross_reference(body_html, number=19, state="OPEN", repository=REPOSITORY,
-                    base_branch="develop", merged_at=None):
+                    base_branch="develop", merged_at=None, title=""):
     return {"__typename": "CrossReferencedEvent", "isCrossRepository": repository != REPOSITORY,
             "source": {"__typename": "PullRequest", "number": number, "state": state,
-                       "url": f"https://github.com/{repository}/pull/{number}", "bodyHTML": body_html,
+                       "url": f"https://github.com/{repository}/pull/{number}", "bodyHTML": body_html, "title": title,
                        "baseRefName": base_branch, "mergedAt": merged_at,
                        "repository": {"nameWithOwner": repository, "isPrivate": False}}}
 
@@ -125,6 +125,26 @@ class GitHubIssuesTests(unittest.TestCase):
             with self.assertRaisesRegex(GitHubError, "verifiable public pull request link data"):
                 client.open_linked_pull_request(REPOSITORY, 7)
 
+    def test_open_pr_title_claims_the_exact_same_repository_issue(self):
+        client = GitHubClient()
+        reference = f'<p>Thanks for the report in <a href="https://github.com/{REPOSITORY}/issues/7">#7</a>.</p>'
+        ignored = [
+            cross_reference(reference, 15, title="Investigate a parser issue (#7)"),
+            cross_reference(reference, 16, title="Fix another parser issue (#70)"),
+            cross_reference(reference, 17, title="Fix a parser issue (discussed in #7)"),
+            cross_reference(reference, 18, title="Fix the parser, but not this issue (#7)"),
+            cross_reference(reference, 20, title="Do not fix a parser issue (#7)"),
+            cross_reference(reference, 21, title="Fix a parser issue (#7)", repository="other/project"),
+        ]
+        with patch.object(client, "_request_json", side_effect=[
+            pull_request_link_response(timeline=ignored),
+            pull_request_link_response(timeline=[*ignored, cross_reference(
+                reference, title="Fix deferred input batching (#7)"
+            )]),
+        ]):
+            self.assertIsNone(client.open_linked_pull_request(REPOSITORY, 7))
+            self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
+
     def test_newest_merged_claim_is_reported_and_does_not_stop_the_open_search(self):
         client = GitHubClient()
         body = f'<p>Fixes <a href="https://github.com/{REPOSITORY}/issues/7">#7</a></p>'
@@ -145,6 +165,16 @@ class GitHubIssuesTests(unittest.TestCase):
         with patch.object(client, "_request_json", side_effect=[first, second]):
             self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7),
                              (f"https://github.com/{REPOSITORY}/pull/21", None))
+
+    def test_merged_pr_title_claim_is_advisory(self):
+        client = GitHubClient()
+        prior = cross_reference("<p>Earlier work</p>", state="MERGED", title="Fix a parser issue (#7)",
+                                merged_at=STAMP)
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(timeline=[prior])):
+            self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7), (None, {
+                "state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/19",
+                "base_branch": "develop", "merged_at": STAMP,
+            }))
 
     def test_list_transport_accepts_arrays_while_get_stays_object_only(self):
         client = GitHubClient()

@@ -55,6 +55,7 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
                 number
                 state
                 url
+                title
                 bodyHTML
                 baseRefName
                 mergedAt
@@ -79,6 +80,7 @@ class _IssueWorkLink(HTMLParser):
     _suffix = r"(?:(?:the\s+)?issue\s+)?$"
     _claim = re.compile(_action + r"\s+" + _suffix, re.IGNORECASE)
     _claim_with_colon = re.compile(_action + r"(?:\s*:\s*|\s+)" + _suffix, re.IGNORECASE)
+    _title_action = re.compile(r"^" + _action + r"\b", re.IGNORECASE)
     _negation = re.compile(r"(?:\b(?:not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
     _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
     _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -90,6 +92,15 @@ class _IssueWorkLink(HTMLParser):
         self.prefix = ""
         self.quoted = []
         self.found = False
+
+    @classmethod
+    def title_claims_issue(cls, title, issue_number):
+        if not isinstance(title, str) or len(title) > 256:
+            return False
+        title = title.strip()
+        summary = title.removesuffix(f" (#{issue_number})")
+        return (summary != title and cls._title_action.match(summary) is not None
+                and cls._negation.search(summary) is None)
 
     def handle_starttag(self, tag, attrs):
         if tag in self._quoted:
@@ -492,7 +503,8 @@ class GitHubClient:
             work_link = _IssueWorkLink(issue_url, allow_colon=is_merged)
             work_link.feed(pr["bodyHTML"])
             work_link.close()
-            if not work_link.found:
+            issue_number = issue_url.rsplit("/", 1)[1]
+            if not (work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)):
                 return None
             linked = {"state": pr["state"], "url": url}
             if is_merged:
