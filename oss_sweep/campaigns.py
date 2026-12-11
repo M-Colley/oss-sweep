@@ -43,6 +43,9 @@ def select_repositories(explicit, groups, store, excludes=(), limit=20):
         if name not in seen and name not in excluded and f"{owner}/*" not in excluded:
             selected.append(name)
             seen.add(name)
+    if not selected and candidates:
+        raise ValueError("No repositories selected. Repository exclusions matched all candidates. "
+                         "Choose another repository or group.")
     if not selected:
         raise ValueError("No repositories selected. Use 'repos add OWNER/REPO', pass repositories/groups, or adjust exclusions.")
     if len(selected) > limit:

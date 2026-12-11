@@ -227,7 +227,7 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
         upgrade_result = self.invoke("upgrade-libs", "skip/one", "--offline", config=policy)
         for code, event in (issue_result, upgrade_result):
             self.assertEqual(code, 2, event)
-            self.assertIn("No repositories selected", event["error"])
+            self.assertIn("Repository exclusions matched all candidates", event["error"])
         self.factory.assert_not_called()
 
     def test_invalid_config_exclusion_fails_before_github_access(self):
