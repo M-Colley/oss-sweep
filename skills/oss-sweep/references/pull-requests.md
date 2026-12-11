@@ -13,11 +13,12 @@ Use this reference when a maintenance task includes issue triage, patch review o
 
 ## Triage before changing code
 
-1. Read each relevant issue and linked discussion, then check its current status against the current default branch.
-2. Search open PRs, recently merged changes and upstream dependencies for an existing fix. Inspect their actual diffs and checks before starting parallel work.
-3. Establish a concrete failure or performance problem: trigger, affected versions, observed behavior and expected public behavior. Record missing reproduction evidence explicitly.
-4. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem.
-5. Classify remaining work as actionable, dependent/blocked, already addressed or needing human/domain input. An issue count is not a target for bulk closing or a reason to flood a project with PRs.
+1. Review feedback on the contributor's previous pull requests with `python LAUNCHER --json pr-feedback OWNER/REPO --author LOGIN`. Follow `search.next_page` with the same limit and open shortened or unread discussions. Carry applicable maintainer requests into the work.
+2. Read each relevant issue and linked discussion, then check its current status against the current default branch.
+3. Search open PRs, recently merged changes and upstream dependencies for an existing fix. Inspect their actual diffs and checks before starting parallel work.
+4. Establish a concrete failure or performance problem: trigger, affected versions, observed behavior and expected public behavior. Record missing reproduction evidence explicitly.
+5. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem.
+6. Classify remaining work as actionable, dependent/blocked, already addressed or needing human/domain input. An issue count is not a target for bulk closing or a reason to flood a project with PRs.
 
 Recheck the target branch and relevant pending work before publication. A fix can become obsolete when a dependency, replacement model or related PR lands. Explain the new evidence; close or withdraw public work only when authorized.
 

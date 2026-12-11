@@ -255,6 +255,55 @@ def _campaign_lines(data):
     return lines
 
 
+def _pr_feedback(data):
+    search = data["search"]
+    coverage = "complete" if data["complete"] else "partial"
+    requests = data["requests"]
+    lines = [f"PR feedback for {data['author']} in {data['repository']} ({coverage})",
+             f"GitHub requests used {requests['used']} of {requests['limit']}."]
+    if requests["stop_reason"]:
+        lines.append(requests["stop_reason"])
+    if "error" in search:
+        lines.append("GitHub search did not return a page.")
+        return lines
+    lines.append(f"Search page {search['page']} reports {search['total_matches']} matching pull requests.")
+    lines.append(search["coverage"])
+    if search["incomplete_results"]:
+        lines.append("GitHub reported incomplete search results.")
+    if search["next_page"] is not None:
+        lines.append(f"Read the next search page with --page {search['next_page']} and the same --limit.")
+    elif search["total_matches"] > search["cap"]:
+        lines.append("GitHub's search cap leaves some pull requests outside this read.")
+    for pr in data["pull_requests"]:
+        state = "merged" if pr["merged"] else pr["state"]
+        lines.append(f"#{pr['number']} {pr['title']} ({state}) {pr['url']}")
+        if pr["title_truncated"]:
+            lines.append("  The title is shortened. Open the pull request for the full text.")
+        for name, source in pr["feedback"].items():
+            if "unread" in source:
+                lines.append(f"  {name.capitalize()} unread.")
+                continue
+            label = "read" if source["complete"] else "partially read"
+            lines.append(f"  {name.capitalize()} {label}, {len(source['items'])} entries")
+            if "error" in source:
+                lines.append("    " + _text(source["error"]))
+            elif source["next_page"] is not None:
+                lines.append("    More pages remain. Increase --max-pages or open the pull request.")
+            for item in source["items"][:_LIST_LIMIT]:
+                author = item.get("author") or "Unknown author"
+                state = " [" + item["state"] + "]" if "state" in item else ""
+                path = " (" + item["path"] + ")" if "path" in item else ""
+                stamp = item.get("submitted_at") or item.get("created_at")
+                lines.append(f"    {author}{state}{path} {stamp} {item['url']}")
+                if item["body"]:
+                    lines.append("      " + item["body"])
+                if item["body_truncated"] or item.get("path_truncated"):
+                    lines.append("      Text shortened. Open the entry to read it in full.")
+            if len(source["items"]) > _LIST_LIMIT:
+                lines.append("    Use --json for the remaining fetched entries.")
+    return lines
+
+
 def render(data: dict) -> str:
     """Render concise status messages without credentials, source dumps, or ANSI."""
     if not isinstance(data, dict):
@@ -262,7 +311,9 @@ def render(data: dict) -> str:
     data = _safe(data)
     status = data.get("status", "")
     lines = []
-    if status == "skill_installed":
+    if status == "pr_feedback_checked":
+        lines = _pr_feedback(data)
+    elif status == "skill_installed":
         lines = ["OSS Sweep skill installed for " + _text(data.get("agent", "your agent")) + "."]
         lines += _path(data, "destination", "Skill folder") + _path(data, "workspace", "Shared workspace")
         lines.append("Invoke: " + _text(data.get("invocation", "$oss-sweep")))

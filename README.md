@@ -108,6 +108,19 @@ Preparation failures are recorded separately and skipped in later batches, so on
 
 Issue lists include questions, feature requests, blocked work and reports already addressed elsewhere. Related PRs and upstream dependencies still need host-agent triage; the CLI does not verify all PRs automatically. If context or evidence is insufficient, return an empty diff and explain the gap. The CLI does not apply fixes, execute project tests or post PRs. When requested, the host agent can implement a focused fix in an authorized checkout and run actual project checks before preparing a contribution.
 
+## Read feedback on previous pull requests
+
+Before starting work in a repository, review conversation comments, submitted reviews, and inline review comments on pull requests from the contributing account.
+
+```powershell
+python -m oss_sweep pr-feedback OWNER/REPO --author LOGIN
+python -m oss_sweep --json pr-feedback OWNER/REPO --author LOGIN --limit 10 --page 2 --max-pages 3
+```
+
+GitHub search selects pull requests in every state by update time. `--limit` sets the number of pull requests per search page and defaults to five. Use the reported next search page with the same limit. GitHub can lag recent updates and caps search at 1,000 results.
+
+The command reads each feedback source in GitHub's order and follows pagination within the `--max-pages` bound, which defaults to two pages of 50 entries per source and pull request. Each invocation uses at most 50 requests and stops on GitHub HTTP 403 or 429. Bodies are capped at 1,500 characters. Partial reads report missing pages, shortened entries, or request failures and exit with status 2. Use the entry links for full discussions. The command needs no local configuration and makes only GitHub reads.
+
 ## Plan library upgrades
 
 Prepare dependency work for a group and inspect it before generating proposals:

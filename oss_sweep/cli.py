@@ -27,6 +27,7 @@ from .queue import TaskQueue
 from .worker import run_worker, validate_options
 from .diagnostics import diagnose
 from .presentation import render
+from .pr_feedback import read_pull_request_feedback
 from .repositories import RepositoryStore
 
 
@@ -938,6 +939,12 @@ def _parser():
     worker.add_argument("--watch", action="store_true", help="Wait for new work until the dispatch time or job limit")
     worker.add_argument("--poll-seconds", type=float, default=5)
     worker.add_argument("--max-seconds", type=float, default=300, help="Dispatch time limit; does not terminate an in-flight request")
+    feedback = commands.add_parser("pr-feedback", help="Read feedback on an author's previous GitHub pull requests")
+    feedback.add_argument("repo", metavar="OWNER/REPO")
+    feedback.add_argument("--author", required=True, help="Login of the pull request author")
+    feedback.add_argument("--limit", type=int, default=5, help="Pull requests per search page (1–20)")
+    feedback.add_argument("--page", type=int, default=1, help="GitHub search page, starting at 1")
+    feedback.add_argument("--max-pages", type=int, default=2, help="Pages per feedback source and pull request (1–10)")
     for command in dict.fromkeys(commands.choices.values()):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     return parser
@@ -983,6 +990,11 @@ def main(argv=None):
                 found["output"] = str(_write_json(args.out, found))
             _emit(found)
             return 0
+        if args.command == "pr-feedback":
+            result = read_pull_request_feedback(GitHubClient(), args.repo, args.author, limit=args.limit,
+                                                page=args.page, max_pages=args.max_pages)
+            _emit(result)
+            return 0 if result["complete"] else 2
         planning = args.command in ("issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
         using_default_limits = planning and not config_path.is_file()
         if not config_path.is_file() and not planning:
@@ -1019,6 +1031,10 @@ def main(argv=None):
             _emit(summary)
         return 0
     except (ValueError, OSError, sqlite3.Error, GitHubError, providers.ProviderError, InvalidOperation) as error:
+        if args.command == "pr-feedback":
+            _emit({"status": "error", "error": str(error), "next_command": "python -m oss_sweep pr-feedback --help"},
+                  sys.stderr)
+            return 2
         message = (f"Configuration already exists at {config_path}. Check setup with: python -m oss_sweep doctor"
                    if isinstance(error, FileExistsError) else str(error))
         event = {"status": "error", "error": message}
