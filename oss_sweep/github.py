@@ -1,7 +1,7 @@
 """Bounded, read-only GitHub REST access. Never executes repository contents."""
 
 import base64
-from datetime import datetime
+from datetime import date, datetime
 from http.client import HTTPException
 import json
 import os
@@ -13,6 +13,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 ISSUE_PAGE_SIZE = 100
 MAX_ISSUE_PAGES = 100
+PULL_REQUEST_PAGE_SIZE = 50
+MAX_PULL_REQUEST_PAGES = 20
 
 
 class GitHubError(RuntimeError):
@@ -134,7 +136,7 @@ class GitHubClient:
     def __init__(self):
         self._opener = build_opener(_NoRedirect())
 
-    def _get_json(self, path: str, params: dict | None = None):
+    def _get_json(self, path: str, params: dict | None = None, *, with_link=False):
         if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
             raise ValueError("Invalid API path")
         url = "https://api.github.com" + path
@@ -150,6 +152,7 @@ class GitHubClient:
         try:
             with self._opener.open(Request(url, headers=headers), timeout=30) as response:
                 data = response.read(MAX_RESPONSE_BYTES + 1)
+                link = response.headers.get("Link") if with_link else None
         except HTTPError as error:
             retry = (error.headers or {}).get("Retry-After")
             reset = (error.headers or {}).get("X-RateLimit-Reset")
@@ -173,7 +176,7 @@ class GitHubClient:
                 raise GitHubError("GitHub response exceeded the JSON nesting limit")
             children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
             pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
-        return result
+        return (result, link) if with_link else result
 
     def get(self, path: str, params: dict | None = None) -> dict:
         result = self._get_json(path, params)
@@ -331,6 +334,69 @@ class GitHubClient:
                 "coverage": "Earliest comments ordered by ascending ID; this is not the latest discussion. "
                             "Bodies are limited to 1,500 characters. Completeness requires the known issue "
                             "comment count to match the sample and no truncated bodies; concurrent changes may affect coverage."}
+
+    def count_pull_requests(self, repo: str, author: str, day: date) -> int:
+        """Count matching PRs created on a UTC day without relying on search indexing."""
+        day_text = day.isoformat()
+        return self._count_pull_requests(repo, author, f"{day_text}T00:00:00Z", f"{day_text}T23:59:59Z",
+                                         "the UTC day")
+
+    def count_pull_requests_since(self, repo: str, author: str, since: str, through: str) -> int:
+        """Count matching PRs in an inclusive UTC timestamp window."""
+        try:
+            _issue_date(since)
+            _issue_date(through)
+        except GitHubError:
+            raise ValueError("--since must be a UTC date (YYYY-MM-DD) or timestamp (YYYY-MM-DDTHH:MM:SSZ)") from None
+        if since > through:
+            raise ValueError("--since must not be later than the current UTC time")
+        return self._count_pull_requests(repo, author, since, through, "the requested UTC window")
+
+    def _count_pull_requests(self, repo, author, since, through, window):
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", author):
+            raise ValueError("Pull request author must be a GitHub login")
+        self._active_public_repo(repo)
+        author = author.casefold()
+        total = 0
+        seen = set()
+        previous_date = None
+        for page in range(1, MAX_PULL_REQUEST_PAGES + 1):
+            items, link = self._get_json(f"/repos/{repo}/pulls", {
+                "state": "all", "sort": "created", "direction": "desc",
+                "per_page": PULL_REQUEST_PAGE_SIZE, "page": page,
+            }, with_link=True)
+            if not isinstance(items, list) or len(items) > PULL_REQUEST_PAGE_SIZE:
+                raise GitHubError("Malformed GitHub pull request page")
+            for item in items:
+                if not isinstance(item, dict):
+                    raise GitHubError("Malformed GitHub pull request")
+                number = item.get("number")
+                if type(number) is not int or number < 1:
+                    raise GitHubError("Malformed GitHub pull request number")
+                try:
+                    created_at = _issue_date(item.get("created_at"))
+                except GitHubError:
+                    raise GitHubError("Malformed GitHub pull request timestamp") from None
+                if number in seen or (previous_date is not None and created_at > previous_date):
+                    raise GitHubError("Pull request listing changed during pagination. Run the limit check again.")
+                previous_date = created_at
+                seen.add(number)
+                if created_at < since:
+                    return total
+                user = item.get("user")
+                login = user.get("login") if isinstance(user, dict) else None
+                if not isinstance(login, str) or not login:
+                    raise GitHubError("Malformed GitHub pull request author")
+                if created_at <= through and login.casefold() == author:
+                    total += 1
+            if not link:
+                return total
+            relations = re.findall(r'<[^>]+>\s*;\s*rel="([a-z]+)"', link)
+            if not relations:
+                raise GitHubError("Malformed GitHub pull request pagination header")
+            if "next" not in relations:
+                return total
+        raise GitHubError(f"Pull request listing reached the page limit before covering {window}")
 
     def discover(self, query: str, limit: int = 30) -> dict:
         if not isinstance(query, str) or not query.strip() or len(query) > 256:
