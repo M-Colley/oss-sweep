@@ -8,6 +8,8 @@ import stat
 import tempfile
 import tomllib
 
+from .repositories import normalize_repository_exclusion
+
 DEFAULT_CONFIG = '''# Local policy; keep credentials in environment variables.
 # Weekly accounting resets Monday 00:00 UTC, independently of provider resets.
 [budget]
@@ -37,6 +39,9 @@ max_file_bytes = 16000
 # Selected source contents and path bytes; task metadata has a separate bound.
 max_context_bytes = 48000
 max_output_tokens = 4096
+
+[repositories]
+exclude = []
 '''
 
 
@@ -50,6 +55,14 @@ def _validate_loaded(config: dict) -> dict:
     for section in ("budget", "provider", "rates", "limits"):
         if not isinstance(config.get(section), dict):
             raise ValueError(f"Configuration needs a [{section}] table")
+    repositories = config.get("repositories", {})
+    if not isinstance(repositories, dict):
+        raise ValueError("Configuration needs [repositories] to be a table")
+    excludes = repositories.get("exclude", [])
+    if not isinstance(excludes, list):
+        raise ValueError("repositories.exclude must be an array of repository references or OWNER/* patterns")
+    for value in excludes:
+        normalize_repository_exclusion(value)
     limits = config["limits"]
     for key, maximum in (("max_files", 100), ("max_file_bytes", 100000),
                          ("max_context_bytes", 1000000), ("max_output_tokens", 32768)):

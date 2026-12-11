@@ -52,6 +52,16 @@ def normalize_repository(value):
     return validate_repo(address).lower()
 
 
+def normalize_repository_exclusion(value):
+    """Accept a repository reference or an owner-wide exclusion."""
+    if isinstance(value, str):
+        value = value.strip()
+        if value.endswith("/*"):
+            owner = normalize_repository(value[:-1] + "placeholder").split("/", 1)[0]
+            return f"{owner}/*"
+    return normalize_repository(value)
+
+
 def _group_name(value):
     if not isinstance(value, str):
         raise ValueError("Group name must be nonempty text")

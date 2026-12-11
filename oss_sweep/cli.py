@@ -811,7 +811,7 @@ def _worker_command(args, config, state):
 def _selection_options(parser):
     parser.add_argument("repository", nargs="*", metavar="REPO", help="GitHub names/URLs; defaults to saved repositories")
     parser.add_argument("--group", action="append", default=[], help="Use a saved group; repeat to combine groups")
-    parser.add_argument("--exclude", action="append", default=[], help="Exclude a repository from this invocation")
+    parser.add_argument("--exclude", action="append", default=[], help="Exclude OWNER/REPO or OWNER/* from this invocation")
     parser.add_argument("--limit", type=int, default=20, help="Maximum selected repositories (default: 20, maximum: 100)")
 
 
@@ -870,7 +870,7 @@ def _parser():
     issues = commands.add_parser("issues", help="Scan GitHub issues and optionally prepare issue-linked fix proposals")
     issues.add_argument("repository", nargs="*", metavar="REPO", help="GitHub names/URLs; defaults to saved repositories")
     issues.add_argument("--group", action="append", default=[])
-    issues.add_argument("--exclude", action="append", default=[])
+    issues.add_argument("--exclude", action="append", default=[], help="Exclude OWNER/REPO or OWNER/* from this invocation")
     issues.add_argument("--repo-limit", type=int, default=20, help="Maximum selected repositories (1–100)")
     issue_count = issues.add_mutually_exclusive_group()
     issue_count.add_argument("--all", action="store_true", help="Enumerate all matching issue pages, with resumable page limits")
@@ -988,6 +988,9 @@ def main(argv=None):
         if not config_path.is_file() and not planning:
             raise ValueError(f"No configuration at {config_path}. Start with: python -m oss_sweep init")
         config = tomllib.loads(DEFAULT_CONFIG) if using_default_limits else load_config(config_path)
+        if args.command in ("prepare", "issues", *_UPGRADE_COMMANDS):
+            configured_exclusions = config.get("repositories", {}).get("exclude", [])
+            args.exclude = [*configured_exclusions, *args.exclude]
         if args.command == "configure":
             return _configure(args, config_path, config)
         if args.command == "prepare":

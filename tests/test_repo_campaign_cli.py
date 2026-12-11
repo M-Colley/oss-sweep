@@ -89,8 +89,8 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
         self.shell.assert_not_called()
         self.assertFalse(self.config.exists(), "Planning should not initialize a provider configuration")
 
-    def invoke(self, *args, human=False, json_after=False, default_registry=False):
-        argv = ["--config", str(self.config), "--state-dir", str(self.state)]
+    def invoke(self, *args, human=False, json_after=False, default_registry=False, config=None):
+        argv = ["--config", str(config or self.config), "--state-dir", str(self.state)]
         if not default_registry:
             argv += ["--repos-file", str(self.registry)]
         if not human and not json_after:
@@ -203,6 +203,42 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
         code, worker = self.invoke("worker")
         self.assertEqual(code, 2, worker)
         self.assertIn("configuration", worker["error"].lower())
+
+    def test_config_exclusions_apply_to_explicit_and_saved_repositories(self):
+        policy = self.root / "campaign.toml"
+        policy.write_text(cli.DEFAULT_CONFIG.replace(
+            "exclude = []", 'exclude = ["Blocked-Org/*", "https://github.com/skip/one"]',
+        ), encoding="utf-8")
+        self.add("blocked-org/saved", "skip/one", "skip/two", "owner/allowed", group="campaign")
+        before = self.registry.read_bytes()
+
+        code, prepared = self.invoke(
+            "prepare", "https://github.com/Blocked-Org/explicit", "--group", "campaign",
+            "--exclude", "skip/two", "--limit", "1", "--kind", "bugfix",
+            "--objective", "Review a reproducible behavior bug", config=policy,
+        )
+        self.assertEqual(code, 0, prepared)
+        self.assertEqual(prepared["repository"], "owner/allowed")
+        self.assertEqual(self.github.snapshot_calls, ["owner/allowed"])
+        self.assertEqual(self.registry.read_bytes(), before)
+
+        self.factory.reset_mock()
+        issue_result = self.invoke("issues", "blocked-org/saved", "--issue", "1", config=policy)
+        upgrade_result = self.invoke("upgrade-libs", "skip/one", "--offline", config=policy)
+        for code, event in (issue_result, upgrade_result):
+            self.assertEqual(code, 2, event)
+            self.assertIn("Repository exclusions matched all candidates", event["error"])
+        self.factory.assert_not_called()
+
+    def test_invalid_config_exclusion_fails_before_github_access(self):
+        policy = self.root / "campaign.toml"
+        policy.write_text(cli.DEFAULT_CONFIG.replace(
+            "exclude = []", 'exclude = "blocked-org/*"',
+        ), encoding="utf-8")
+        code, event = self.invoke("issues", "owner/allowed", "--issue", "1", config=policy)
+        self.assertEqual(code, 2, event)
+        self.assertIn("repositories.exclude", event["error"])
+        self.factory.assert_not_called()
 
     def test_empty_and_over_cap_selection_fail_before_any_github_access(self):
         self.add(*(f"owner/repo{index}" for index in range(21)), group="large")

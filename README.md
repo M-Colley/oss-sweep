@@ -62,6 +62,15 @@ Replace the example names with your chosen projects. A text import contains one 
 
 See [examples/repositories.txt](examples/repositories.txt) for a small import example.
 
+Add persistent exclusions to the configuration file selected by `--config`. Use a repository name or GitHub URL to exclude one project, or `OWNER/*` to exclude every repository owned by an account or organization.
+
+```toml
+[repositories]
+exclude = ["example-org/example-project", "another-org/*"]
+```
+
+`prepare`, `issues`, and `upgrade-libs` apply these exclusions to explicit repositories and saved groups before counting the repository limit. Use `--exclude` to add exclusions for one invocation.
+
 The shareable list lives in `oss-sweep-repos.json` beside your configuration path. Use global `--repos-file PATH` to choose another list. Repository selection does not require initialization, a model, or an API key.
 
 Save a bounded search directly into a group:
