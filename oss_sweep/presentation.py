@@ -353,12 +353,18 @@ def render(data: dict) -> str:
     elif status == "pr_limit_checked":
         author = _text(data.get("author"), 39)
         repo = _text(data.get("repository"), 140)
-        day = _text(data.get("utc_date"), 10)
         opened = _number(data.get("opened", 0))
         limit = _number(data.get("limit", 0))
         remaining = _number(data.get("remaining", 0))
-        lines = [f"Pull requests opened by {author} in {repo} on {day} UTC: {opened}.",
-                 f"{remaining} remaining under the daily limit of {limit}."]
+        if "since" in data:
+            since = _text(data["since"], 20)
+            through = _text(data["through"], 20)
+            lines = [f"{author} opened {opened} pull requests in {repo} from {since} through {through}.",
+                     f"{remaining} remaining under the limit of {limit} for this window."]
+        else:
+            day = _text(data.get("utc_date"), 10)
+            lines = [f"Pull requests opened by {author} in {repo} on {day} UTC: {opened}.",
+                     f"{remaining} remaining under the daily limit of {limit}."]
     elif status == "repos_list":
         groups = data.get("groups", {})
         total = sum(len(repositories) for repositories in groups.values() if isinstance(repositories, list))

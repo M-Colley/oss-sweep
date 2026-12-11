@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -86,6 +87,39 @@ class CLITests(unittest.TestCase):
                     self.assertEqual(result["remaining"], remaining)
                     self.assertEqual(result["utc_date"], count.call_args.args[2].isoformat())
         self.assertFalse(self.config.exists())
+
+    def test_pr_limit_since_normalizes_dates_and_timestamps_and_reports_the_window(self):
+        self.config = self.root / "absent.toml"
+        now = datetime(2026, 12, 11, 20, 0, 0, 500000, tzinfo=timezone.utc)
+        with patch.object(cli, "datetime") as clock, patch.object(
+                cli.GitHubClient, "count_pull_requests_since", return_value=10) as count:
+            clock.now.return_value = now
+            for value, since in (("2026-12-04", "2026-12-04T00:00:00Z"),
+                                 ("2026-12-04T18:07:10+00:00", "2026-12-04T18:07:10Z")):
+                with self.subTest(value=value):
+                    status, result = self.invoke("pr-limit", "owner/project", "--author", "test-user",
+                                                 "--limit", 10, "--since", value)
+                    self.assertEqual(status, 1)
+                    self.assertEqual(result["opened"], 10)
+                    self.assertEqual(result["remaining"], 0)
+                    self.assertEqual(result["since"], since)
+                    self.assertEqual(result["through"], "2026-12-11T20:00:00Z")
+                    self.assertNotIn("utc_date", result)
+                    count.assert_called_with("owner/project", "test-user", since, "2026-12-11T20:00:00Z")
+        self.assertFalse(self.config.exists())
+
+    def test_pr_limit_since_rejects_bad_or_future_starts_before_reading_github(self):
+        self.config = self.root / "absent.toml"
+        with patch.object(cli, "datetime") as clock, patch.object(cli.GitHubClient, "_active_public_repo") as read:
+            clock.now.return_value = datetime(2026, 12, 11, 20, tzinfo=timezone.utc)
+            for value in ("2026-02-30", "2026-12-04T18:07:10", "2026-12-04T18:07:10+01:00", "2026-12-12"):
+                with self.subTest(value=value):
+                    status, result = self.invoke("pr-limit", "owner/project", "--author", "test-user",
+                                                 "--limit", 10, "--since", value)
+                    self.assertEqual(status, 2)
+                    self.assertIn("--since", result["error"])
+                    self.assertNotIn("remaining", result)
+            read.assert_not_called()
 
     def test_pr_limit_error_never_indicates_available_capacity(self):
         self.config = self.root / "absent.toml"

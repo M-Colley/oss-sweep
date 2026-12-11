@@ -45,6 +45,28 @@ class GitHubTests(unittest.TestCase):
         ])
         self.assertTrue(all(call.kwargs == {"with_link": True} for call in client._get_json.call_args_list))
 
+    def test_pull_request_count_since_verifies_the_inclusive_window_across_pages(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=repository("project"))
+        pages = [
+            [pull(8, "test-user", "2026-12-11T20:00:01Z"),
+             pull(7, "Test-User", "2026-12-11T20:00:00Z", state="closed", merged_at="2026-12-11T20:00:00Z"),
+             pull(6, "other-user", "2026-12-11T17:00:00Z")],
+            [pull(5, "test-user", "2026-12-06T00:00:00Z", state="open", draft=True),
+             pull(4, "test-user", "2026-12-04T18:07:10Z", state="closed"),
+             pull(3, "test-user", "2026-12-04T18:07:09Z", state="closed")],
+        ]
+        responses = []
+        for next_page, items in enumerate(pages, 2):
+            response = FakeResponse(json.dumps(items).encode("utf-8"))
+            response.headers = {"Link": f'<https://api.github.com/repositories/123/pulls?page={next_page}>; rel="next"'}
+            responses.append(response)
+        client._opener.open = Mock(side_effect=responses)
+        count = client.count_pull_requests_since("owner/project", "test-user",
+                                                 "2026-12-04T18:07:10Z", "2026-12-11T20:00:00Z")
+        self.assertEqual(count, 3)
+        self.assertEqual(client._opener.open.call_count, 2)
+
     def test_pull_request_count_reads_pagination_header_from_http_response(self):
         client = GitHubClient()
         client.get = Mock(return_value=repository("project"))

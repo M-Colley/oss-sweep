@@ -337,10 +337,25 @@ class GitHubClient:
 
     def count_pull_requests(self, repo: str, author: str, day: date) -> int:
         """Count matching PRs created on a UTC day without relying on search indexing."""
+        day_text = day.isoformat()
+        return self._count_pull_requests(repo, author, f"{day_text}T00:00:00Z", f"{day_text}T23:59:59Z",
+                                         "the UTC day")
+
+    def count_pull_requests_since(self, repo: str, author: str, since: str, through: str) -> int:
+        """Count matching PRs in an inclusive UTC timestamp window."""
+        try:
+            _issue_date(since)
+            _issue_date(through)
+        except GitHubError:
+            raise ValueError("--since must be a UTC date (YYYY-MM-DD) or timestamp (YYYY-MM-DDTHH:MM:SSZ)") from None
+        if since > through:
+            raise ValueError("--since must not be later than the current UTC time")
+        return self._count_pull_requests(repo, author, since, through, "the requested UTC window")
+
+    def _count_pull_requests(self, repo, author, since, through, window):
         if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", author):
             raise ValueError("Pull request author must be a GitHub login")
         self._active_public_repo(repo)
-        day_text = day.isoformat()
         author = author.casefold()
         total = 0
         seen = set()
@@ -366,14 +381,13 @@ class GitHubClient:
                     raise GitHubError("Pull request listing changed during pagination. Run the limit check again.")
                 previous_date = created_at
                 seen.add(number)
-                created_day = created_at[:10]
-                if created_day < day_text:
+                if created_at < since:
                     return total
                 user = item.get("user")
                 login = user.get("login") if isinstance(user, dict) else None
                 if not isinstance(login, str) or not login:
                     raise GitHubError("Malformed GitHub pull request author")
-                if created_day == day_text and login.casefold() == author:
+                if created_at <= through and login.casefold() == author:
                     total += 1
             if not link:
                 return total
@@ -382,7 +396,7 @@ class GitHubClient:
                 raise GitHubError("Malformed GitHub pull request pagination header")
             if "next" not in relations:
                 return total
-        raise GitHubError("Pull request listing reached the page limit before covering the UTC day")
+        raise GitHubError(f"Pull request listing reached the page limit before covering {window}")
 
     def discover(self, query: str, limit: int = 30) -> dict:
         if not isinstance(query, str) or not query.strip() or len(query) > 256:
