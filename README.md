@@ -115,9 +115,12 @@ Before starting work in a repository, review conversation comments, submitted re
 ```powershell
 python -m oss_sweep pr-feedback OWNER/REPO --author LOGIN
 python -m oss_sweep --json pr-feedback OWNER/REPO --author LOGIN --limit 10 --page 2 --max-pages 3
+python -m oss_sweep pr-feedback OWNER/REPO --author LOGIN --pull-request 75 --pull-request 76
 ```
 
 GitHub search selects pull requests in every state by update time. `--limit` sets the number of pull requests per search page and defaults to five. Use the reported next search page with the same limit. GitHub can lag recent updates and caps search at 1,000 results.
+
+Use `--pull-request NUMBER` to read a known PR directly before GitHub has indexed it. Repeat the option for up to 20 distinct PRs. Each PR must belong to the requested repository and author. The result covers the selected numbers.
 
 The command reads each feedback source in GitHub's order and follows pagination within the `--max-pages` bound, which defaults to two pages of 50 entries per source and pull request. Each invocation uses at most 50 requests and stops on GitHub HTTP 403 or 429. Bodies are capped at 1,500 characters. Partial reads report missing pages, shortened entries, or request failures and exit with status 2. Use the entry links for full discussions. The command needs no local configuration and makes only GitHub reads.
 

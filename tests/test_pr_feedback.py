@@ -27,6 +27,13 @@ def search_result(number=4, **overrides):
     return item
 
 
+def pull_result(number=4, **overrides):
+    item = search_result(number)
+    item["merged_at"] = item.pop("pull_request")["merged_at"]
+    item.update(overrides)
+    return item
+
+
 def feedback_item(identity, body="Please cover an empty input.", **overrides):
     item = {"id": identity, "user": {"login": "Maintainer"}, "body": body, "created_at": STAMP}
     item.update(overrides)
@@ -187,6 +194,60 @@ class PullRequestFeedbackTests(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(main(["pr-feedback", REPO, "--author", "contributor"]), 0)
         self.assertIn("0 matching pull requests", output.getvalue())
+
+    def test_known_number_reads_feedback_without_search_or_duplicate_requests(self):
+        client = client_for({
+            (f"{BASE}/pulls/4", 1): (pull_result(), None),
+            (f"{BASE}/issues/4/comments", 1): ([feedback_item(10)], None),
+            (f"{BASE}/pulls/4/reviews", 1): ([], None),
+            (f"{BASE}/pulls/4/comments", 1): ([], None),
+        })
+        result = read_pull_request_feedback(client, REPO, "contributor", numbers=[4, 4])
+        self.assertTrue(result["complete"])
+        self.assertNotIn("search", result)
+        self.assertEqual(result["selection"], {"numbers": [4], "errors": []})
+        self.assertEqual(result["requests"]["used"], 5)
+        pr, = result["pull_requests"]
+        self.assertTrue(pr["merged"])
+        self.assertEqual(pr["feedback"]["conversation"]["items"][0]["id"], 10)
+
+    def test_known_numbers_keep_author_and_repository_checks_and_report_partial_coverage(self):
+        client = client_for({
+            (f"{BASE}/pulls/4", 1): (pull_result(user={"login": "other"}), None),
+            (f"{BASE}/pulls/5", 1): (pull_result(5, html_url="https://github.com/other/example/pull/5"), None),
+            (f"{BASE}/pulls/6", 1): (pull_result(6, merged_at=None, state="open"), None),
+            (f"{BASE}/issues/6/comments", 1): ([], None),
+            (f"{BASE}/pulls/6/reviews", 1): ([], None),
+            (f"{BASE}/pulls/6/comments", 1): ([], None),
+        })
+        result = read_pull_request_feedback(client, REPO, "contributor", numbers=[4, 5, 6])
+        self.assertFalse(result["complete"])
+        errors = result["selection"]["errors"]
+        self.assertEqual([error["number"] for error in errors], [4, 5])
+        self.assertIn("requested author", errors[0]["error"])
+        self.assertEqual([pr["number"] for pr in result["pull_requests"]], [6])
+
+    def test_known_number_stops_on_rate_limit_and_marks_later_selection_unread(self):
+        throttled = HTTPError("https://api.github.com", 429, "rate limited", {}, io.BytesIO())
+        client = client_for({(f"{BASE}/pulls/4", 1): (throttled, None)})
+        result = read_pull_request_feedback(client, REPO, "contributor", numbers=[4, 5])
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["requests"]["used"], 2)
+        self.assertIn("HTTP 429", result["requests"]["stop_reason"])
+        self.assertEqual([error["number"] for error in result["selection"]["errors"]], [4, 5])
+
+    def test_cli_renders_the_read_for_known_numbers(self):
+        client = client_for({
+            (f"{BASE}/pulls/4", 1): (pull_result(), None),
+            (f"{BASE}/issues/4/comments", 1): ([], None),
+            (f"{BASE}/pulls/4/reviews", 1): ([], None),
+            (f"{BASE}/pulls/4/comments", 1): ([], None),
+        })
+        output = io.StringIO()
+        with patch("oss_sweep.cli.GitHubClient", return_value=client), contextlib.redirect_stdout(output):
+            self.assertEqual(main(["pr-feedback", REPO, "--author", "contributor", "--pull-request", "4"]), 0)
+        self.assertIn("Selected pull requests #4.", output.getvalue())
+        self.assertIn("Conversation read", output.getvalue())
 
 
 if __name__ == "__main__":

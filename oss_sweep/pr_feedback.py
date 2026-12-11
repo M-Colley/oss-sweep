@@ -86,16 +86,42 @@ def _read_feedback(fetch, repository, pr, source, endpoint, anchor, max_pages):
     return result
 
 
-def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pages=2):
-    """Read a page of an author's PRs and bounded feedback from each REST source."""
+def _pull_request_metadata(item, repo, author, merged_at):
+    if not isinstance(item, dict):
+        raise GitHubError("Malformed GitHub pull request")
+    try:
+        number = _integer(item.get("number"), "Pull request number", 1)
+    except ValueError:
+        raise GitHubError("Malformed GitHub pull request number") from None
+    url = f"https://github.com/{repo}/pull/{number}"
+    user = item.get("user")
+    login = user.get("login") if isinstance(user, dict) else None
+    if not isinstance(login, str) or login.casefold() != author.casefold():
+        raise GitHubError("GitHub pull request does not match the requested author")
+    html_url = item.get("html_url")
+    if (not isinstance(html_url, str) or html_url.casefold() != url.casefold()
+            or item.get("state") not in ("open", "closed")):
+        raise GitHubError("Malformed GitHub pull request")
+    title, truncated = _issue_text(item.get("title"), "pull request title", 256)
+    return {"number": number, "url": url, "title": title, "title_truncated": truncated,
+            "state": item["state"], "merged": merged_at is not None}
+
+
+def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pages=2, numbers=()):
+    """Read bounded feedback for selected PR numbers or a page of author search."""
     if not isinstance(author, str) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", author):
         raise ValueError("Pull request author must be a GitHub login")
     _integer(limit, "Pull requests per page", 1, 20)
     _integer(page, "Search page", 1, (_SEARCH_CAP + limit - 1) // limit)
     _integer(max_pages, "Feedback page limit", 1, 10)
     validate_repo(repo)
+    numbers = list(dict.fromkeys(_integer(number, "Pull request number", 1) for number in numbers))
+    _integer(len(numbers), "Pull requests selected", 0, 20)
+    if numbers and page != 1:
+        raise ValueError("--page only applies to author search")
     requests = 0
     stop_reason = None
+    selection = {"numbers": numbers, "errors": []}
     search = {"page": page, "next_page": None, "total_matches": None, "incomplete_results": None,
               "cap": _SEARCH_CAP, "complete": False,
               "coverage": "GitHub's search index can lag updates. Search pages may change between reads."}
@@ -114,15 +140,54 @@ def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pag
             raise
 
     def result():
+        coverage_complete = not selection["errors"] if numbers else search["complete"]
         return {"status": "pr_feedback_checked", "repository": repo, "author": author,
-                "pull_requests": prs, "complete": search["complete"] and all(pr["complete"] for pr in prs),
-                "search": search, "requests": {"used": requests, "limit": _REQUEST_LIMIT,
+                "pull_requests": prs, "complete": coverage_complete and all(pr["complete"] for pr in prs),
+                **({"selection": selection} if numbers else {"search": search}),
+                "requests": {"used": requests, "limit": _REQUEST_LIMIT,
                                                "stop_reason": stop_reason},
                 "feedback_page_limit": max_pages, "feedback_body_limit": _BODY_LIMIT}
+
+    def append_feedback(pr):
+        feedback = {}
+        for name, endpoint, anchor in _SOURCES:
+            if stop_reason:
+                feedback[name] = {"items": [], "pages": 0, "next_page": 1,
+                                  "complete": False, "unread": stop_reason}
+            else:
+                feedback[name] = _read_feedback(fetch, repo, pr, name, endpoint, anchor, max_pages)
+        pr["feedback"] = feedback
+        pr["complete"] = not pr["title_truncated"] and all(source["complete"] for source in feedback.values())
+        prs.append(pr)
 
     try:
         requests += 1
         client._active_public_repo(repo)
+    except GitHubAccessError as failure:
+        stop_reason = str(failure)
+        if numbers:
+            selection["errors"] = [{"number": number, "error": stop_reason} for number in numbers]
+        else:
+            search["error"] = stop_reason
+        return result()
+
+    if numbers:
+        for number in numbers:
+            try:
+                if stop_reason:
+                    raise GitHubError(stop_reason)
+                item, _ = fetch(f"/repos/{repo}/pulls/{number}", None)
+                merged_at = item.get("merged_at") if isinstance(item, dict) else None
+                pr = _pull_request_metadata(item, repo, author, merged_at)
+                if pr["number"] != number:
+                    raise GitHubError("GitHub returned a different pull request number")
+            except GitHubError as failure:
+                selection["errors"].append({"number": number, "error": str(failure)})
+                continue
+            append_feedback(pr)
+        return result()
+
+    try:
         data, link = fetch("/search/issues", {
             "q": f"repo:{repo} is:pr author:{author}", "sort": "updated", "order": "desc",
             "per_page": limit, "page": page,
@@ -145,30 +210,9 @@ def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pag
     for match in matches:
         if not isinstance(match, dict) or not isinstance(match.get("pull_request"), dict):
             raise GitHubError("Expected a pull request in GitHub search results")
-        try:
-            number = _integer(match.get("number"), "Pull request number", 1)
-        except ValueError:
-            raise GitHubError("Malformed GitHub pull request number") from None
-        url = f"https://github.com/{repo}/pull/{number}"
-        user = match.get("user")
-        login = user.get("login") if isinstance(user, dict) else None
-        if not isinstance(login, str) or login.casefold() != author.casefold():
-            raise GitHubError("GitHub pull request does not match the requested author")
-        if (not isinstance(match.get("html_url"), str) or match["html_url"].casefold() != url.casefold()
-                or match.get("state") not in ("open", "closed") or number in seen):
-            raise GitHubError("Malformed or repeated GitHub pull request search item")
-        seen.add(number)
-        title, truncated = _issue_text(match.get("title"), "pull request title", 256)
-        pr = {"number": number, "url": url, "title": title, "title_truncated": truncated,
-              "state": match["state"], "merged": match["pull_request"].get("merged_at") is not None}
-        feedback = {}
-        for name, endpoint, anchor in _SOURCES:
-            if stop_reason:
-                feedback[name] = {"items": [], "pages": 0, "next_page": 1,
-                                  "complete": False, "unread": stop_reason}
-            else:
-                feedback[name] = _read_feedback(fetch, repo, pr, name, endpoint, anchor, max_pages)
-        pr["feedback"] = feedback
-        pr["complete"] = not truncated and all(source["complete"] for source in pr["feedback"].values())
-        prs.append(pr)
+        pr = _pull_request_metadata(match, repo, author, match["pull_request"].get("merged_at"))
+        if pr["number"] in seen:
+            raise GitHubError("Repeated GitHub pull request search item")
+        seen.add(pr["number"])
+        append_feedback(pr)
     return result()

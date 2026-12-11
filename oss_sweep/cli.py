@@ -944,6 +944,8 @@ def _parser():
     feedback.add_argument("--author", required=True, help="Login of the pull request author")
     feedback.add_argument("--limit", type=int, default=5, help="Pull requests per search page (1–20)")
     feedback.add_argument("--page", type=int, default=1, help="GitHub search page, starting at 1")
+    feedback.add_argument("--pull-request", type=int, action="append", default=[], metavar="NUMBER",
+                          help="Read a known pull request directly. Repeat for up to 20 PRs.")
     feedback.add_argument("--max-pages", type=int, default=2, help="Pages per feedback source and pull request (1–10)")
     for command in dict.fromkeys(commands.choices.values()):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
@@ -992,7 +994,8 @@ def main(argv=None):
             return 0
         if args.command == "pr-feedback":
             result = read_pull_request_feedback(GitHubClient(), args.repo, args.author, limit=args.limit,
-                                                page=args.page, max_pages=args.max_pages)
+                                                page=args.page, max_pages=args.max_pages,
+                                                numbers=args.pull_request)
             _emit(result)
             return 0 if result["complete"] else 2
         planning = args.command in ("issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)

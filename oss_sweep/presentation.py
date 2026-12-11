@@ -256,24 +256,31 @@ def _campaign_lines(data):
 
 
 def _pr_feedback(data):
-    search = data["search"]
     coverage = "complete" if data["complete"] else "partial"
     requests = data["requests"]
     lines = [f"PR feedback for {data['author']} in {data['repository']} ({coverage})",
              f"GitHub requests used {requests['used']} of {requests['limit']}."]
     if requests["stop_reason"]:
         lines.append(requests["stop_reason"])
-    if "error" in search:
-        lines.append("GitHub search did not return a page.")
-        return lines
-    lines.append(f"Search page {search['page']} reports {search['total_matches']} matching pull requests.")
-    lines.append(search["coverage"])
-    if search["incomplete_results"]:
-        lines.append("GitHub reported incomplete search results.")
-    if search["next_page"] is not None:
-        lines.append(f"Read the next search page with --page {search['next_page']} and the same --limit.")
-    elif search["total_matches"] > search["cap"]:
-        lines.append("GitHub's search cap leaves some pull requests outside this read.")
+    if "selection" in data:
+        selection = data["selection"]
+        numbers = ", ".join(f"#{number}" for number in selection["numbers"])
+        lines.append(f"Selected pull requests {numbers}.")
+        for failure in selection["errors"]:
+            lines.append(f"#{failure['number']} could not be read. {_text(failure['error'])}")
+    else:
+        search = data["search"]
+        if "error" in search:
+            lines.append("GitHub search did not return a page.")
+            return lines
+        lines.append(f"Search page {search['page']} reports {search['total_matches']} matching pull requests.")
+        lines.append(search["coverage"])
+        if search["incomplete_results"]:
+            lines.append("GitHub reported incomplete search results.")
+        if search["next_page"] is not None:
+            lines.append(f"Read the next search page with --page {search['next_page']} and the same --limit.")
+        elif search["total_matches"] > search["cap"]:
+            lines.append("GitHub's search cap leaves some pull requests outside this read.")
     for pr in data["pull_requests"]:
         state = "merged" if pr["merged"] else pr["state"]
         lines.append(f"#{pr['number']} {pr['title']} ({state}) {pr['url']}")
