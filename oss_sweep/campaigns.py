@@ -10,7 +10,7 @@ import re
 import threading
 from urllib.parse import urlsplit
 
-from .repositories import normalize_repository
+from .repositories import normalize_repository, normalize_repository_exclusion
 from .tasks import MAX_HINT_BYTES, MAX_METADATA_BYTES, task_id, validate_task
 
 _STATE_LOCK = threading.RLock()
@@ -27,8 +27,8 @@ def select_repositories(explicit, groups, store, excludes=(), limit=20):
     if not isinstance(explicit, list) or not isinstance(groups, list):
         raise ValueError("Explicit repositories and groups must be arrays")
     if isinstance(excludes, (str, bytes)) or not isinstance(excludes, (tuple, list, set, frozenset)):
-        raise ValueError("Repository exclusions must be an array of repository names or URLs")
-    excluded = {normalize_repository(value) for value in excludes}
+        raise ValueError("Repository exclusions must be an array of repository references or OWNER/* patterns")
+    excluded = {normalize_repository_exclusion(value) for value in excludes}
     candidates = [normalize_repository(value) for value in explicit]
     for group in groups:
         if not isinstance(group, str) or not group.strip():
@@ -39,7 +39,8 @@ def select_repositories(explicit, groups, store, excludes=(), limit=20):
     selected, seen = [], set()
     for value in candidates:
         name = normalize_repository(value)
-        if name not in seen and name not in excluded:
+        owner = name.split("/", 1)[0]
+        if name not in seen and name not in excluded and f"{owner}/*" not in excluded:
             selected.append(name)
             seen.add(name)
     if not selected:
