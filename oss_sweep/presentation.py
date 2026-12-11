@@ -350,6 +350,15 @@ def render(data: dict) -> str:
         missing_config = (("config" in lowered or ".toml" in lowered) and any(word in lowered for word in ("missing", "no such file", "not found"))) or bool(re.search(r"\bno (?:worker )?configuration\b", lowered))
         command = _CLI + (" budget" if "budget exceeded" in lowered else " init" if missing_config else " doctor")
         lines.append(_next(data, command))
+    elif status == "pr_limit_checked":
+        author = _text(data.get("author"), 39)
+        repo = _text(data.get("repository"), 140)
+        day = _text(data.get("utc_date"), 10)
+        opened = _number(data.get("opened", 0))
+        limit = _number(data.get("limit", 0))
+        remaining = _number(data.get("remaining", 0))
+        lines = [f"Pull requests opened by {author} in {repo} on {day} UTC: {opened}.",
+                 f"{remaining} remaining under the daily limit of {limit}."]
     elif status == "repos_list":
         groups = data.get("groups", {})
         total = sum(len(repositories) for repositories in groups.values() if isinstance(repositories, list))

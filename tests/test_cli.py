@@ -74,6 +74,27 @@ class CLITests(unittest.TestCase):
         self.assertEqual(code, 0)
         return result
 
+    def test_pr_limit_is_read_only_and_reports_headroom_through_exit_status(self):
+        self.config = self.root / "absent.toml"
+        with patch.object(cli.GitHubClient, "count_pull_requests", side_effect=[2, 5, 8]) as count:
+            arguments = ("pr-limit", "owner/project", "--author", "test-user", "--limit", "5")
+            for opened, remaining, code in ((2, 3, 0), (5, 0, 1), (8, 0, 1)):
+                with self.subTest(opened=opened):
+                    status, result = self.invoke(*arguments)
+                    self.assertEqual(status, code)
+                    self.assertEqual(result["opened"], opened)
+                    self.assertEqual(result["remaining"], remaining)
+                    self.assertEqual(result["utc_date"], count.call_args.args[2].isoformat())
+        self.assertFalse(self.config.exists())
+
+    def test_pr_limit_error_never_indicates_available_capacity(self):
+        self.config = self.root / "absent.toml"
+        with patch.object(cli.GitHubClient, "count_pull_requests", side_effect=cli.GitHubError("Page limit reached")):
+            status, result = self.invoke("pr-limit", "owner/project", "--author", "test-user", "--limit", "5")
+        self.assertEqual(status, 2)
+        self.assertEqual(result["error"], "Page limit reached")
+        self.assertNotIn("remaining", result)
+
     def test_init_is_atomic_and_refuses_to_overwrite_policy(self):
         original = self.config.read_bytes()
         code, result = self.invoke("init")

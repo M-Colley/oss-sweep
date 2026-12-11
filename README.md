@@ -72,6 +72,14 @@ python -m oss_sweep discover --query 'language:Python topic:python-library stars
 
 `discover --group NAME` saves its results; `--save` without a group uses `default`. Search coverage is reported, since GitHub cannot return every matching repository through one query.
 
+## Check a daily pull request limit
+
+```powershell
+python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 5 --json
+```
+
+The command reads the repository's pull requests in creation order and counts every pull request the author opened on the current UTC date, including drafts, closed PRs and merged PRs. It exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots.
+
 ## Scan issues and prepare fixes
 
 Inventory a repository's issues, then prepare a bounded batch for a configured worker:
