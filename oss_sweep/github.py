@@ -19,6 +19,10 @@ class GitHubError(RuntimeError):
     pass
 
 
+class GitHubAccessError(GitHubError):
+    """GitHub denied this request or asked the client to stop sending requests."""
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -134,7 +138,7 @@ class GitHubClient:
     def __init__(self):
         self._opener = build_opener(_NoRedirect())
 
-    def _get_json(self, path: str, params: dict | None = None):
+    def _get_json(self, path: str, params: dict | None = None, *, with_link=False):
         if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
             raise ValueError("Invalid API path")
         url = "https://api.github.com" + path
@@ -150,12 +154,15 @@ class GitHubClient:
         try:
             with self._opener.open(Request(url, headers=headers), timeout=30) as response:
                 data = response.read(MAX_RESPONSE_BYTES + 1)
+                link = response.headers.get("Link") if with_link else None
         except HTTPError as error:
-            retry = (error.headers or {}).get("Retry-After")
-            reset = (error.headers or {}).get("X-RateLimit-Reset")
+            response_headers = error.headers or {}
+            retry = response_headers.get("Retry-After")
+            reset = response_headers.get("X-RateLimit-Reset")
             suffix = (f"; retry after {retry} seconds" if retry and retry.isdigit() else "")
             suffix += (f"; rate reset Unix time {reset}" if reset and reset.isdigit() else "")
-            raise GitHubError(f"GitHub returned HTTP {error.code}{suffix}; no retry was made") from None
+            error_type = GitHubAccessError if error.code in (403, 429) else GitHubError
+            raise error_type(f"GitHub returned HTTP {error.code}{suffix}; no retry was made") from None
         except (URLError, OSError, TimeoutError, HTTPException):
             raise GitHubError("GitHub request failed; no retry was made") from None
         if len(data) > MAX_RESPONSE_BYTES:
@@ -173,7 +180,7 @@ class GitHubClient:
                 raise GitHubError("GitHub response exceeded the JSON nesting limit")
             children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
             pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
-        return result
+        return (result, link) if with_link else result
 
     def get(self, path: str, params: dict | None = None) -> dict:
         result = self._get_json(path, params)
@@ -187,6 +194,10 @@ class GitHubClient:
         if not isinstance(result, list):
             raise GitHubError("Expected a GitHub JSON array")
         return result
+
+    def get_with_link(self, path: str, params: dict | None = None):
+        """Read a REST page and its pagination header."""
+        return self._get_json(path, params, with_link=True)
 
     def _active_public_repo(self, repo):
         validate_repo(repo)
