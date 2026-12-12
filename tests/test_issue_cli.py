@@ -50,6 +50,8 @@ class FixtureGitHub(GitHubClient):
         if params.get("labels"):
             labels = set(params["labels"].casefold().split(","))
             items = [item for item in items if labels.issubset({label["name"].casefold() for label in item["labels"]})]
+        if params["direction"] == "desc":
+            items.reverse()
         offset = (params["page"] - 1) * params["per_page"]
         return items[offset:offset + params["per_page"]]
 
@@ -89,6 +91,117 @@ class IssueCLIIntegrationTests(unittest.TestCase):
                              *([] if human else ["--json"]), *map(str, arguments)])
         text = output.getvalue() or error.getvalue()
         return code, text if human else json.loads(text)
+
+    def test_prepare_and_enqueue_skip_linked_issues_within_the_attempt_limit(self):
+        url = f"https://github.com/{REPOSITORY}/pull/19"
+        with patch.object(self.github, "linked_work_pull_requests", side_effect=[(url, None), (None, None)]) as lookup:
+            code, report = self.invoke("issues", REPOSITORY, "--all", "--enqueue", "--max-tasks", "2",
+                                       "--skip-linked-prs")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(lookup.call_count, 2)
+        self.assertEqual(report["skipped"][0]["issue"], 1)
+        self.assertEqual(report["skipped"][0]["pull_request"], url)
+        self.assertEqual([task["issue"] for task in report["tasks"]], [2])
+        self.assertEqual(report["deferred_issues"], 1)
+        self.assertEqual(self.github.snapshots, 1)
+
+    def test_failed_pull_request_lookup_does_not_block_a_retry(self):
+        args = ("issues", REPOSITORY, "--issue", "1", "--prepare", "--skip-linked-prs")
+        with patch.object(self.github, "linked_work_pull_requests", side_effect=GitHubError("lookup failed")):
+            code, failed = self.invoke(*args)
+        self.assertEqual(code, 2)
+        self.assertEqual(failed["tasks"], [])
+        self.assertIn("lookup failed", failed["failures"][0]["error"])
+        self.assertEqual(self.github.snapshots, 0)
+        with patch.object(self.github, "linked_work_pull_requests", return_value=(None, None)):
+            code, completed = self.invoke(*args)
+        self.assertEqual(code, 0)
+        self.assertEqual([task["issue"] for task in completed["tasks"]], [1])
+
+    def test_cached_continuation_advances_past_a_linked_prefix(self):
+        with patch.object(self.github, "linked_work_pull_requests",
+                          side_effect=[(f"https://github.com/{REPOSITORY}/pull/19", None), (None, None)]) as lookup:
+            code, first = self.invoke("issues", REPOSITORY, "--all", "--prepare", "--max-tasks", "1",
+                                      "--skip-linked-prs")
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["tasks"], [])
+            self.assertEqual(first["deferred_issues"], 2)
+            self.assertEqual(first["next_command"], first["preparation_resume_command"])
+            self.assertIn(f"{REPOSITORY}#1", first["preparation_resume_command"])
+            code, second = self.invoke("issues", REPOSITORY, "--from-cache", "--prepare", "--max-tasks", "1",
+                                       "--skip-linked-prs", "--after-issue", f"{REPOSITORY}#1")
+        self.assertEqual(code, 0, second)
+        self.assertEqual([task["issue"] for task in second["tasks"]], [2])
+        self.assertIn(f"{REPOSITORY}#2", second["preparation_resume_command"])
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], [1, 2])
+
+    def test_cached_continuation_preserves_reverse_order_issue_selection(self):
+        options = ("--issue", "3", "--issue", "1", "--prepare", "--max-tasks", "1", "--skip-linked-prs")
+        with patch.object(self.github, "linked_work_pull_requests", return_value=(None, None)) as lookup:
+            code, first = self.invoke("issues", REPOSITORY, *options)
+            self.assertEqual(code, 0, first)
+            self.assertIn(f"{REPOSITORY}#1", first["preparation_resume_command"])
+            code, second = self.invoke("issues", REPOSITORY, *options, "--from-cache", "--after-issue",
+                                       f"{REPOSITORY}#1")
+        self.assertEqual(code, 0, second)
+        self.assertEqual([task["issue"] for task in second["tasks"]], [3])
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], [1, 3])
+
+    def test_merged_claim_is_visible_in_dry_run_and_does_not_skip_preparation(self):
+        url = f"https://github.com/{REPOSITORY}/pull/19"
+        merged = {"state": "MERGED", "url": url, "base_branch": "develop", "merged_at": "2025-04-28T01:39:19Z"}
+        args = ("issues", REPOSITORY, "--issue", "1", "--prepare", "--skip-linked-prs", "--dry-run")
+        with patch.object(self.github, "linked_work_pull_requests", return_value=(None, merged)):
+            code, report = self.invoke(*args)
+            human_code, human = self.invoke(*args, human=True)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(human_code, 0, human)
+        self.assertEqual(report["merged_pull_requests"], [{
+            "repository": REPOSITORY, "issue": 1, "pull_request": url,
+            "base_branch": "develop", "merged_at": "2025-04-28T01:39:19Z",
+        }])
+        self.assertEqual([task["issue"] for task in report["tasks"]], [1])
+        self.assertEqual(report["skipped"], [])
+        self.assertIn(f"{url} merged into develop", human)
+        self.assertFalse(self.state.exists())
+
+    def test_standalone_link_screen_lists_verified_issues_without_preparing_tasks(self):
+        self.github.items = FixtureGitHub(count=4).items
+        url = f"https://github.com/{REPOSITORY}/pull/19"
+        merged = {"url": url, "base_branch": "develop", "merged_at": STAMP}
+        with patch.object(self.github, "linked_work_pull_requests", side_effect=[
+            (url, None), (None, merged), GitHubError("lookup failed")
+        ]) as lookup:
+            code, report = self.invoke("issues", REPOSITORY, "--all", "--skip-linked-prs",
+                                       "--max-tasks", "3", "--dry-run")
+        self.assertEqual(code, 2, report)
+        self.assertEqual(report["issues_seen"], 4)
+        self.assertEqual([issue["number"] for issue in report["repositories"][0]["issues"]], [2])
+        self.assertEqual(report["skipped"][0]["pull_request"], url)
+        self.assertEqual(report["merged_pull_requests"][0]["issue"], 2)
+        self.assertEqual(report["failures"][0]["issue"], 3)
+        self.assertEqual(report["deferred_issues"], 1)
+        self.assertEqual(lookup.call_count, 3)
+        self.assertEqual(report["tasks"], [])
+        self.assertEqual((self.github.snapshots, self.github.blobs), (0, 0))
+        self.assertFalse(self.state.exists())
+
+    def test_standalone_link_screen_resumes_cached_work_and_refreshes_issue_state(self):
+        with patch.object(self.github, "linked_work_pull_requests", return_value=(None, None)) as lookup:
+            code, first = self.invoke("issues", REPOSITORY, "--all", "--skip-linked-prs",
+                                      "--max-tasks", "1")
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["next_command"], first["link_screen_resume_command"])
+            self.assertNotIn("--prepare", first["next_command"])
+            self.github.items[1]["state"] = "closed"
+            code, second = self.invoke("issues", REPOSITORY, "--from-cache", "--skip-linked-prs",
+                                       "--after-issue", f"{REPOSITORY}#1", "--max-tasks", "2", "--repo-limit", "21")
+        self.assertEqual(code, 0, second)
+        self.assertRegex(second["next_command"], r"(?:'--repo-limit'|--repo-limit) (?:'21'|21)(?: |$)")
+        self.assertEqual([item["number"] for item in second["repositories"][0]["issues"]], [3])
+        self.assertEqual(second["skipped"][0]["issue"], 2)
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], [1, 3])
+        self.assertFalse((self.state / "tasks").exists())
 
     def test_inventory_and_cached_batches_need_no_model_or_configuration(self):
         with patch.object(providers, "complete") as model:
@@ -180,6 +293,43 @@ class IssueCLIIntegrationTests(unittest.TestCase):
             catalog = IssueCatalog(self.state / "issues.sqlite3")
             self.assertEqual(len(list(catalog.records(REPOSITORY, "open", []))), 205)
             self.assertTrue(remainder["repositories"][0]["complete"])
+
+    def test_newest_scan_resumes_its_own_checkpoint(self):
+        with patch.object(cli, "GitHubClient", return_value=FixtureGitHub(205)):
+            _, oldest = self.invoke("issues", REPOSITORY, "--limit", "2")
+            _, newest = self.invoke("issues", REPOSITORY, "--limit", "2", "--newest-first")
+            code, newer_remainder = self.invoke("issues", REPOSITORY, "--newest-first", "--all", "--resume")
+            self.assertEqual(code, 0, newer_remainder)
+            code, older_remainder = self.invoke("issues", REPOSITORY, "--all", "--resume")
+            self.assertEqual(code, 0, older_remainder)
+        self.assertEqual([issue["number"] for issue in oldest["repositories"][0]["issues"]], [1, 2])
+        self.assertEqual([issue["number"] for issue in newest["repositories"][0]["issues"]], [205, 204])
+        self.assertIn("--newest-first", newest["repositories"][0]["resume_command"])
+        self.assertNotIn("--newest-first", oldest["repositories"][0]["resume_command"])
+        self.assertEqual(
+            [issue["number"] for issue in newer_remainder["repositories"][0]["issues"]],
+            list(range(203, 0, -1)),
+        )
+        self.assertEqual(
+            [issue["number"] for issue in older_remainder["repositories"][0]["issues"]],
+            list(range(3, 206)),
+        )
+
+    def test_newest_cached_link_screen_keeps_order_in_its_continuation(self):
+        options = ("issues", REPOSITORY, "--skip-linked-prs", "--newest-first")
+        linked = f"https://github.com/{REPOSITORY}/pull/19"
+        with patch.object(self.github, "linked_work_pull_requests",
+                          side_effect=[(linked, None), (None, None), (None, None)]) as lookup:
+            code, first = self.invoke(*options, "--max-tasks", "1")
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["skipped"][0]["issue"], 3)
+            self.assertIn("--newest-first", first["link_screen_resume_command"])
+            self.assertIn(f"{REPOSITORY}#3", first["link_screen_resume_command"])
+            code, remaining = self.invoke(*options, "--from-cache", "--after-issue", f"{REPOSITORY}#3")
+            self.assertEqual(code, 0, remaining)
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], [3, 2, 1])
+        self.assertEqual([issue["number"] for issue in remaining["repositories"][0]["issues"]], [2, 1])
+        self.assertFalse((self.state / "tasks").exists())
 
     def test_cached_preparation_rechecks_current_issue_state(self):
         self.invoke("issues", REPOSITORY, "--all")
