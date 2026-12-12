@@ -69,6 +69,18 @@ def _issue_date(value):
     return value
 
 
+def _issue_assignees(raw):
+    if not isinstance(raw, list):
+        return None
+    logins = []
+    for assignee in raw[:10]:
+        login = assignee.get("login") if isinstance(assignee, dict) else None
+        if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?", login):
+            return None
+        logins.append(login)
+    return {"logins": logins, "total": len(raw)}
+
+
 def _normalized_issue(repository, item):
     if not isinstance(item, dict) or "pull_request" in item:
         raise GitHubError("Expected an issue, not a pull request or other item")
@@ -101,7 +113,8 @@ def _normalized_issue(repository, item):
     result = {"number": number, "url": url, "title": title, "body": body,
               "state": item["state"], "labels": labels, "updated_at": _issue_date(item.get("updated_at")),
               "body_truncated": body_truncated, "comments_total": comments,
-              "title_truncated": title_truncated, "labels_truncated": labels_truncated}
+              "title_truncated": title_truncated, "labels_truncated": labels_truncated,
+              "assignees": _issue_assignees(item.get("assignees"))}
     if "created_at" in item:
         result["created_at"] = _issue_date(item["created_at"])
     return result

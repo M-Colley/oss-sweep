@@ -34,6 +34,7 @@ MAX_INPUT_BYTES = 2 * 1024 * 1024
 _MAX_INT = 2**63 - 1
 _JSON_OUTPUT = ContextVar("oss_sweep_json_output", default=False)
 _UPGRADE_COMMANDS = ("upgrade-libs", "upgrade-deps")
+_MAX_EXPLICIT_ISSUES = 100
 
 
 def _emit(value, stream=None):
@@ -417,6 +418,16 @@ def _command_text(arguments):
     return "python -m oss_sweep " + shlex.join(map(str, arguments))
 
 
+def _reported_assignees(record, *, cached):
+    assignees = record.get("assignees")
+    if not isinstance(assignees, dict):
+        return None
+    logins, total = assignees.get("logins"), assignees.get("total")
+    if not isinstance(logins, list) or type(total) is not int or total < len(logins):
+        return None
+    return {"logins": logins, "total": total, "source": "cache" if cached else "github"}
+
+
 def _issue_campaign(args, config, state, *, using_default_limits=False):
     from .issues import IssueCatalog, IssueSource, check_issue_scope, prepare_issue_task
     if not 1 <= args.limit <= 10000 or not 1 <= args.max_tasks <= 1000 or not 0 <= args.comments <= 5:
@@ -427,10 +438,12 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         raise ValueError("--resume uses a saved cursor; do not combine it with --from-cache, --issue or manual cursors")
     if args.issue and (args.all or args.start_page != 1 or args.start_offset):
         raise ValueError("--issue selects issue numbers directly; do not combine it with --all or manual cursors")
-    if any(number < 1 for number in args.issue) or len(args.issue) > 100:
-        raise ValueError("Select at most 100 positive --issue numbers")
+    if any(number < 1 for number in args.issue) or len(args.issue) > _MAX_EXPLICIT_ISSUES:
+        raise ValueError(f"Select at most {_MAX_EXPLICIT_ISSUES} positive --issue numbers")
     if args.refresh and not (args.prepare or args.enqueue):
         raise ValueError("Use --refresh with --prepare or --enqueue")
+    prepare_tasks = args.prepare or args.enqueue
+    screen_assignments = args.skip_assigned and not prepare_tasks
     labels = list(dict.fromkeys(label.strip() for value in args.label for label in value.split(",")))
     if len(labels) > 30 or any(not label or len(label) > 100 or any(ord(char) < 32 for char in label) for label in labels):
         raise ValueError("Use at most 30 nonempty label names of up to 100 characters")
@@ -444,6 +457,15 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     client = GitHubClient()
     scans, events, skipped, failures = [], [], [], []
     slots, deferred = args.max_tasks, 0
+    check_assignments = args.skip_assigned and args.from_cache
+    assignment_limit = min(args.max_tasks * 5, 1000) if check_assignments else 0
+    assignment_checks, assignment_deferred = 0, {}
+    work_args = ["--enqueue" if args.enqueue else "--prepare"] if prepare_tasks else []
+    work_args += ["--skip-assigned", "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
+    if args.refresh:
+        work_args += ["--refresh"]
+    for path in args.file:
+        work_args += ["--file", path]
     for repository in repositories:
         try:
             scope = IssueCatalog.scope(repository, args.state, labels)
@@ -453,7 +475,9 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 if checkpoint is None:
                     raise ValueError("No saved scan for these repository/state/label filters; start a scan without --resume")
                 if checkpoint.get("complete"):
-                    skipped.append({"repository": repository, "reason": "The saved scan is complete; use --from-cache to prepare tasks or start a new scan"})
+                    next_step = "screen cached issues" if screen_assignments else "prepare tasks"
+                    skipped.append({"repository": repository,
+                                    "reason": f"The saved scan is complete; use --from-cache to {next_step} or start a new scan"})
                     continue
                 start_page, start_offset = checkpoint["next_page"], checkpoint["next_offset"]
             def save_page(records, cursor):
@@ -485,17 +509,23 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                                    "--state", args.state, "--all", "--resume", "--max-pages", str(args.max_pages)]
                     for label in labels:
                         resume_args += ["--label", label]
+                    if args.skip_assigned:
+                        resume_args += work_args
                     scan["resume_command"] = _command_text(resume_args)
-            scan["issues"] = [{key: record[key] for key in ("number", "url", "title", "state", "labels", "updated_at")}
-                              for record in records]
+            issue_fields = ("number", "url", "title", "state", "labels", "updated_at")
+            scan["issues"] = [] if screen_assignments else [
+                {**{key: record[key] for key in issue_fields},
+                 "assignees": _reported_assignees(record, cached=args.from_cache)}
+                for record in records
+            ]
             scans.append(scan)
-            if not (args.prepare or args.enqueue):
+            if not (prepare_tasks or screen_assignments):
                 continue
-            source = IssueSource(client, repository)
+            source = IssueSource(client, repository) if prepare_tasks else None
             for record in records:
                 number = record["number"]
-                previous = catalog.prepared(repository, number) if catalog else None
-                previous_failure = catalog.failure(repository, number) if catalog else None
+                previous = catalog.prepared(repository, number) if prepare_tasks and catalog else None
+                previous_failure = catalog.failure(repository, number) if prepare_tasks and catalog else None
                 if previous_failure and not args.refresh:
                     skipped.append({"repository": repository, "issue": number,
                                     "reason": "Preparation failed earlier; use --refresh --issue " + str(number) + " to retry",
@@ -506,28 +536,52 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                                     "task": str(state / "tasks" / f"{previous['task_id']}.json"),
                                     "reason": "Issue already has prepared work; use --refresh to regenerate its context"})
                     continue
-                if slots == 0:
+                if prepare_tasks and slots == 0:
                     deferred += 1
                     continue
-                slots -= 1
+                if check_assignments and assignment_checks == assignment_limit:
+                    assignment_deferred.setdefault(repository, []).append(number)
+                    deferred += 1
+                    continue
+                if not args.skip_assigned:
+                    slots -= 1
+                checking_assignment = check_assignments
                 try:
                     reused = previous is not None and not args.refresh
+                    cached = args.from_cache
+                    if cached and (args.skip_assigned or not reused):
+                        if check_assignments:
+                            assignment_checks += 1
+                        record = client.issue(repository, number)
+                        cached = False
+                        if catalog and not args.dry_run:
+                            catalog.save_page(repository, [record])
+                        if (args.state != "all" and record["state"] != args.state
+                                or not {label.casefold() for label in labels}.issubset({label.casefold() for label in record["labels"]})):
+                            skipped.append({"repository": repository, "issue": number,
+                                            "reason": "Current issue no longer matches the requested state/labels"})
+                            continue
+                    assignees = _reported_assignees(record, cached=cached)
+                    if args.skip_assigned:
+                        if assignees is None or assignees["total"] > 0:
+                            skipped.append({"repository": repository, "issue": number, "assignees": assignees,
+                                            "reason": "Issue assignment is unknown" if assignees is None else "Issue is assigned"})
+                            continue
+                        if prepare_tasks:
+                            slots -= 1
+                    checking_assignment = False
+                    if screen_assignments:
+                        scan["issues"].append({**{key: record[key] for key in issue_fields},
+                                               "assignees": assignees})
+                        continue
                     if reused:
                         task = _read_task(state / "tasks" / f"{previous['task_id']}.json", config["limits"])
                     else:
-                        if args.from_cache:
-                            record = client.issue(repository, number)
-                            if catalog and not args.dry_run:
-                                catalog.save_page(repository, [record])
-                            if (args.state != "all" and record["state"] != args.state
-                                    or not {label.casefold() for label in labels}.issubset({label.casefold() for label in record["labels"]})):
-                                skipped.append({"repository": repository, "issue": number,
-                                                "reason": "Current issue no longer matches the requested state/labels"})
-                                continue
                         task = prepare_issue_task(source, record, config["limits"], requested_files=args.file,
                                                   comments_limit=args.comments)
                     check_issue_scope(task, repository, number)
                     event = {"repository": repository, "issue": number, "issue_url": record["url"],
+                             "assignees": assignees,
                              "task_id": task["id"], "base_sha": task["base_sha"], "reused": reused,
                              "files": [file["path"] for file in task["files"]], "tests": "not_run",
                              "comments_complete": task["issue"]["comments_complete"],
@@ -549,15 +603,25 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     events.append(event)
                 except (ValueError, OSError, GitHubError, sqlite3.Error) as error:
                     failures.append({"repository": repository, "issue": number, "error": str(error)})
-                    if catalog and not args.dry_run:
+                    if prepare_tasks and catalog and not args.dry_run and not checking_assignment:
                         catalog.record_failure(repository, number, error)
         except (ValueError, OSError, GitHubError, sqlite3.Error) as error:
             failures.append({"repository": repository, "error": str(error)})
     command_prefix = ["--config", str(args.config.resolve()), "--state-dir", str(state)]
     next_arguments = command_prefix + (["worker", "--dry-run"] if args.enqueue else
         ["export-task", events[0]["task"]] if events and not args.dry_run else
-        ["issues", *repositories, "--state", args.state, "--from-cache", "--prepare", "--max-tasks", str(args.max_tasks)])
+        ["issues", *repositories, "--state", args.state, "--from-cache", "--max-tasks", str(args.max_tasks)])
     if not args.enqueue and not (events and not args.dry_run):
+        if screen_assignments:
+            next_arguments += ["--repo-limit", str(args.repo_limit)]
+        else:
+            next_arguments.append("--prepare")
+        if args.skip_assigned:
+            next_arguments += ["--skip-assigned", "--comments", str(args.comments)]
+            if args.refresh:
+                next_arguments += ["--refresh"]
+            for path in args.file:
+                next_arguments += ["--file", path]
         for label in labels:
             next_arguments += ["--label", label]
         for number in args.issue:
@@ -565,7 +629,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     if args.dry_run:
         next_arguments = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit), "--state", args.state,
                                            "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
-        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh"):
+        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_assigned"):
             if getattr(args, name):
                 next_arguments += ["--" + name.replace("_", "-")]
         if not args.all:
@@ -579,12 +643,28 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             next_arguments += ["--file", path]
         if args.out:
             next_arguments += ["--out", str(args.out.resolve())]
-    result = {"status": "issues_prepared" if args.prepare or args.enqueue else "issues_scanned",
+    continuations = []
+    for repository, numbers in assignment_deferred.items():
+        arguments = command_prefix + ["issues", repository, "--from-cache", "--state", args.state, *work_args]
+        for label in labels:
+            arguments += ["--label", label]
+        for offset in range(0, len(numbers), _MAX_EXPLICIT_ISSUES):
+            batch = numbers[offset:offset + _MAX_EXPLICIT_ISSUES]
+            follow_up = arguments + [value for number in batch for value in ("--issue", str(number))]
+            continuations.append({"repository": repository, "issues": batch, "command": _command_text(follow_up)})
+            if len(continuations) == 1 and not events:
+                next_arguments = follow_up
+    result = {"status": "issues_prepared" if prepare_tasks else "issues_scanned",
               "repositories": scans, "tasks": events, "skipped": skipped, "failures": failures,
               "deferred_issues": deferred,
               "issues_seen": sum(scan["returned"] for scan in scans), "dry_run": args.dry_run,
               "queued": args.enqueue and not args.dry_run, "calls_made": 0, "using_default_limits": using_default_limits,
               "next_command": _command_text(next_arguments)}
+    if args.skip_assigned:
+        result["skip_assigned"] = True
+    if check_assignments:
+        result["assignment_checks"] = {"made": assignment_checks, "limit": assignment_limit,
+                                       "continuations": continuations}
     if not args.dry_run:
         result["catalog"] = str(catalog_path)
         result["manifest"] = str((args.out or state / "issues" / f"{uuid4().hex[:12]}.json").resolve())
@@ -880,6 +960,8 @@ def _parser():
     issues.add_argument("--issue", type=int, action="append", default=[], help="Select an issue number directly; repeat for several")
     issues.add_argument("--prepare", action="store_true", help="Prepare bounded tasks for model review after scanning")
     issues.add_argument("--enqueue", action="store_true", help="Prepare tasks and add them to the budgeted worker queue")
+    issues.add_argument("--skip-assigned", action="store_true",
+                        help="Skip issues that are assigned or have unknown assignment status")
     issues.add_argument("--max-tasks", type=int, default=20, help="Maximum preparation/enqueue attempts across repositories (1–1000)")
     issues.add_argument("--comments", type=int, default=3, help="Include up to this many comments per prepared issue (0–5)")
     issues.add_argument("--file", action="append", default=[], help="Explicit source file; otherwise use mentioned files and bounded source selection")
