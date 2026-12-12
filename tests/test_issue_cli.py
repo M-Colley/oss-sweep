@@ -50,6 +50,8 @@ class FixtureGitHub(GitHubClient):
         if params.get("labels"):
             labels = set(params["labels"].casefold().split(","))
             items = [item for item in items if labels.issubset({label["name"].casefold() for label in item["labels"]})]
+        if params["direction"] == "desc":
+            items.reverse()
         offset = (params["page"] - 1) * params["per_page"]
         return items[offset:offset + params["per_page"]]
 
@@ -291,6 +293,43 @@ class IssueCLIIntegrationTests(unittest.TestCase):
             catalog = IssueCatalog(self.state / "issues.sqlite3")
             self.assertEqual(len(list(catalog.records(REPOSITORY, "open", []))), 205)
             self.assertTrue(remainder["repositories"][0]["complete"])
+
+    def test_newest_scan_resumes_its_own_checkpoint(self):
+        with patch.object(cli, "GitHubClient", return_value=FixtureGitHub(205)):
+            _, oldest = self.invoke("issues", REPOSITORY, "--limit", "2")
+            _, newest = self.invoke("issues", REPOSITORY, "--limit", "2", "--newest-first")
+            code, newer_remainder = self.invoke("issues", REPOSITORY, "--newest-first", "--all", "--resume")
+            self.assertEqual(code, 0, newer_remainder)
+            code, older_remainder = self.invoke("issues", REPOSITORY, "--all", "--resume")
+            self.assertEqual(code, 0, older_remainder)
+        self.assertEqual([issue["number"] for issue in oldest["repositories"][0]["issues"]], [1, 2])
+        self.assertEqual([issue["number"] for issue in newest["repositories"][0]["issues"]], [205, 204])
+        self.assertIn("--newest-first", newest["repositories"][0]["resume_command"])
+        self.assertNotIn("--newest-first", oldest["repositories"][0]["resume_command"])
+        self.assertEqual(
+            [issue["number"] for issue in newer_remainder["repositories"][0]["issues"]],
+            list(range(203, 0, -1)),
+        )
+        self.assertEqual(
+            [issue["number"] for issue in older_remainder["repositories"][0]["issues"]],
+            list(range(3, 206)),
+        )
+
+    def test_newest_cached_link_screen_keeps_order_in_its_continuation(self):
+        options = ("issues", REPOSITORY, "--skip-linked-prs", "--newest-first")
+        linked = f"https://github.com/{REPOSITORY}/pull/19"
+        with patch.object(self.github, "linked_work_pull_requests",
+                          side_effect=[(linked, None), (None, None), (None, None)]) as lookup:
+            code, first = self.invoke(*options, "--max-tasks", "1")
+            self.assertEqual(code, 0, first)
+            self.assertEqual(first["skipped"][0]["issue"], 3)
+            self.assertIn("--newest-first", first["link_screen_resume_command"])
+            self.assertIn(f"{REPOSITORY}#3", first["link_screen_resume_command"])
+            code, remaining = self.invoke(*options, "--from-cache", "--after-issue", f"{REPOSITORY}#3")
+            self.assertEqual(code, 0, remaining)
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], [3, 2, 1])
+        self.assertEqual([issue["number"] for issue in remaining["repositories"][0]["issues"]], [2, 1])
+        self.assertFalse((self.state / "tasks").exists())
 
     def test_cached_preparation_rechecks_current_issue_state(self):
         self.invoke("issues", REPOSITORY, "--all")

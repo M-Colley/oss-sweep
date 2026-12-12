@@ -45,9 +45,11 @@ class IssueCatalog:
                 yield connection
 
     @staticmethod
-    def scope(repository, state, labels):
-        return hashlib.sha256(json.dumps([repository.lower(), state, sorted(label.casefold() for label in labels)],
-                                         separators=(",", ":")).encode()).hexdigest()
+    def scope(repository, state, labels, *, newest_first=False):
+        filters = [repository.lower(), state, sorted(label.casefold() for label in labels)]
+        if newest_first:
+            filters.append("newest-first")
+        return hashlib.sha256(json.dumps(filters, separators=(",", ":")).encode()).hexdigest()
 
     def checkpoint(self, scope):
         with self._transaction() as connection:
@@ -69,9 +71,12 @@ class IssueCatalog:
                                    "DO UPDATE SET checkpoint_json=excluded.checkpoint_json",
                                    (scope, json.dumps(checkpoint, sort_keys=True)))
 
-    def records(self, repository, state, labels, numbers=()):
+    def records(self, repository, state, labels, numbers=(), *, newest_first=False):
+        direction = "DESC" if newest_first else "ASC"
         with self._transaction() as connection:
-            rows = connection.execute("SELECT record_json FROM issues WHERE repository=? ORDER BY number", (repository,))
+            rows = connection.execute(
+                f"SELECT record_json FROM issues WHERE repository=? ORDER BY number {direction}", (repository,)
+            )
             for row in rows:
                 record = json.loads(row[0])
                 if (state != "all" and record["state"] != state

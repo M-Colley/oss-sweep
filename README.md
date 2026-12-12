@@ -96,7 +96,9 @@ python -m oss_sweep issues OWNER/REPO --state open --label bug --label packaging
 
 `--repo-limit` caps selected repositories separately from task counts. `--state` accepts `open`, `closed` or `all`; repeated `--label` filters require all labels to match. Repeat `--issue N` to select issue numbers directly. Issue bodies and comments are bounded; preparation includes up to three comments by default, configurable with `--comments` up to five. Add `--file path/to/source.py` and `--file tests/test_source.py` when relevant context is missing.
 
-Pages are checkpointed in a local SQLite catalog under the selected state directory. When coverage is partial, repeat the command with its same selection/filter options and `--resume`. Manual cursors use `--start-page` (default 1) and `--start-offset` (default 0). `--max-pages` can lower the per-run bound, up to 100. Rate limits or interrupted scans leave explicit partial coverage instead of claiming completion. `GITHUB_TOKEN` is optional for public reads and useful for larger scans within GitHub's rate limits.
+Use `issues OWNER/REPO --newest-first --limit 20` to start with the most recently created GitHub issues. Cached batches and bounded link checks prioritize higher issue numbers with the same flag.
+
+Pages are checkpointed in a local SQLite catalog under the selected state directory. When coverage is partial, repeat the command with the same selection, filters and order and add `--resume`. Manual cursors use `--start-page` (default 1) and `--start-offset` (default 0). `--max-pages` can lower the per-run bound, up to 100. Rate limits or interrupted scans leave explicit partial coverage instead of claiming completion. `GITHUB_TOKEN` is optional for public reads and useful for larger scans within GitHub's rate limits.
 
 `--from-cache` considers all matching local issue records without enumeration HTTP calls; the live scan's `--limit` does not truncate this cached preparation. New task preparation re-fetches current issue state/labels and can read comments/source, skipping issues that no longer match. This is not a fully offline preparation mode.
 

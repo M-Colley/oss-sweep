@@ -371,7 +371,7 @@ class GitHubClient:
 
     def issues(self, repo: str, *, state="open", labels=(), limit=50,
                start_page=1, start_offset=0, max_pages=MAX_ISSUE_PAGES,
-               on_page=None) -> dict:
+               on_page=None, newest_first=False) -> dict:
         """Enumerate REST issues with exact limits and raw-page resume cursors.
 
         Pages contain 100 raw entries, including skipped pull requests.
@@ -404,7 +404,7 @@ class GitHubClient:
         result, seen, scanned, pages = [], set(), 0, 0
         page, offset, complete, failure = start_page, start_offset, False, None
         while pages < max_pages:
-            params = {"state": state, "sort": "created", "direction": "asc",
+            params = {"state": state, "sort": "created", "direction": "desc" if newest_first else "asc",
                       "per_page": ISSUE_PAGE_SIZE, "page": page}
             if selected_labels:
                 params["labels"] = ",".join(selected_labels)

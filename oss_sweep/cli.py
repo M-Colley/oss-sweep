@@ -467,15 +467,16 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     scans, events, skipped, failures, merged_prs = [], [], [], [], []
     slots, deferred = args.max_tasks, 0
     last_attempt = None
+    order_args = ["--newest-first"] if args.newest_first else []
     issue_fields = ("number", "url", "title", "state", "labels", "updated_at")
     for repository in repositories:
         try:
-            scope = IssueCatalog.scope(repository, args.state, labels)
+            scope = IssueCatalog.scope(repository, args.state, labels, newest_first=args.newest_first)
             checkpoint = catalog.checkpoint(scope) if catalog else None
             start_page, start_offset = args.start_page, args.start_offset
             if args.resume:
                 if checkpoint is None:
-                    raise ValueError("No saved scan for these repository/state/label filters; start a scan without --resume")
+                    raise ValueError("No saved scan for this repository, state, labels and order. Start a scan without --resume")
                 if checkpoint.get("complete"):
                     next_step = "screen cached issues" if screen_links else "prepare tasks"
                     skipped.append({"repository": repository,
@@ -486,14 +487,21 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 if catalog and not args.dry_run:
                     catalog.save_page(repository, records, scope, cursor)
             if args.from_cache:
-                records = list(catalog.records(repository, args.state, labels, args.issue))
+                records = list(catalog.records(
+                    repository, args.state, labels, args.issue, newest_first=args.newest_first
+                ))
                 if repository == after_repo:
-                    records = [record for record in records if record["number"] > after_number]
+                    if args.newest_first:
+                        records = [record for record in records if record["number"] < after_number]
+                    else:
+                        records = [record for record in records if record["number"] > after_number]
                 scan = {"repository": repository, "returned": len(records), "from_cache": True,
                         "complete": False, "coverage": "Cached records only; current GitHub state and full coverage are not verified."}
             elif args.issue:
                 records = [client.issue(repository, number) for number in dict.fromkeys(args.issue)]
                 records = [record for record in records if matches_issue(record)]
+                if args.newest_first:
+                    records.sort(key=lambda record: record["number"], reverse=True)
                 if catalog and not args.dry_run:
                     catalog.save_page(repository, records)
                 scan = {"repository": repository, "returned": len(records), "complete": False,
@@ -501,7 +509,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             else:
                 found = client.issues(repository, state=args.state, labels=labels, limit=None if args.all else args.limit,
                                       start_page=start_page, start_offset=start_offset, max_pages=args.max_pages,
-                                      on_page=save_page)
+                                      on_page=save_page, newest_first=args.newest_first)
                 records = found["issues"]
                 scan = {key: value for key, value in found.items() if key != "issues"}
                 scan["repository"] = repository
@@ -509,7 +517,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     failures.append({"repository": repository, "error": found["error"]})
                 if not found["complete"] and not args.dry_run:
                     resume_args = ["--config", str(args.config.resolve()), "--state-dir", str(state), "issues", repository,
-                                   "--state", args.state, "--all", "--resume", "--max-pages", str(args.max_pages)]
+                                   "--state", args.state, "--all", "--resume", "--max-pages", str(args.max_pages), *order_args]
                     for label in labels:
                         resume_args += ["--label", label]
                     if screen_links:
@@ -523,7 +531,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 continue
             source = IssueSource(client, repository) if prepare_tasks else None
             if args.skip_linked_prs:
-                records.sort(key=lambda issue: issue["number"])
+                records.sort(key=lambda issue: issue["number"], reverse=args.newest_first)
             for record in records:
                 number = record["number"]
                 previous = catalog.prepared(repository, number) if prepare_tasks and catalog else None
@@ -614,7 +622,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     command_prefix = ["--config", str(args.config.resolve()), "--state-dir", str(state)]
     next_arguments = command_prefix + (["worker", "--dry-run"] if args.enqueue else
         ["export-task", events[0]["task"]] if events and not args.dry_run else
-        ["issues", *repositories, "--state", args.state, "--from-cache", "--max-tasks", str(args.max_tasks)])
+        ["issues", *repositories, "--state", args.state, "--from-cache", "--max-tasks", str(args.max_tasks), *order_args])
     if not args.enqueue and not (events and not args.dry_run):
         if screen_links:
             next_arguments += ["--repo-limit", str(args.repo_limit)]
@@ -628,7 +636,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             next_arguments += ["--issue", str(number)]
     if args.dry_run:
         next_arguments = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit), "--state", args.state,
-                                           "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
+                                           "--max-tasks", str(args.max_tasks), "--comments", str(args.comments), *order_args]
         for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_linked_prs"):
             if getattr(args, name):
                 next_arguments += ["--" + name.replace("_", "-")]
@@ -650,7 +658,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         resume_args = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit),
                                         "--state", args.state, "--from-cache", "--after-issue", last_attempt,
                                         "--max-tasks", str(args.max_tasks), "--comments", str(args.comments),
-                                        "--skip-linked-prs"]
+                                        "--skip-linked-prs", *order_args]
         if prepare_tasks:
             resume_args.append("--enqueue" if args.enqueue else "--prepare")
         if args.refresh:
@@ -976,7 +984,9 @@ def _parser():
     issues.add_argument("--file", action="append", default=[], help="Explicit source file; otherwise use mentioned files and bounded source selection")
     issues.add_argument("--from-cache", action="store_true", help="Use cached issues without another backlog enumeration")
     issues.add_argument("--after-issue", metavar="REPO#NUMBER", help="Continue cached preparation or link screening after this issue")
-    issues.add_argument("--resume", action="store_true", help="Continue the saved scan for the same state/label filters")
+    issues.add_argument("--newest-first", action="store_true",
+                        help="Start live scans at the newest end of GitHub creation order and read cached issues by descending number")
+    issues.add_argument("--resume", action="store_true", help="Continue the saved scan for the same state, labels and order")
     issues.add_argument("--refresh", action="store_true", help="Explicitly regenerate previously prepared issue work")
     issues.add_argument("--max-pages", type=int, default=100, help="Maximum GitHub issue pages per repository this run (1–100)")
     issues.add_argument("--start-page", type=int, default=1)
