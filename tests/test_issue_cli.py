@@ -352,11 +352,55 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.assertEqual([item["issue"] for item in resumed["tasks"]], [101])
         self.assertEqual(resumed["tasks"][0]["files"][0], "src/average.py")
 
-    def test_skip_assigned_requires_a_preparation_mode(self):
-        code, error = self.invoke("issues", REPOSITORY, "--skip-assigned")
-        self.assertEqual(code, 2, error)
-        self.assertIn("with --prepare or --enqueue", error["error"])
+    def test_skip_assigned_filters_live_inventory_without_preparing_work(self):
+        self.github.items = FixtureGitHub(4).items
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+        for item in self.github.items[2:]:
+            item["assignees"] = []
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke("issues", REPOSITORY, "--skip-assigned",
+                                       "--max-tasks", "1", "--dry-run")
+        self.assertEqual(code, 0, report)
+        live_issue.assert_not_called()
+        scan, = report["repositories"]
+        self.assertEqual([issue["number"] for issue in scan["issues"]], [3, 4])
+        self.assertEqual([item["reason"] for item in report["skipped"]],
+                         ["Issue is assigned", "Issue assignment is unknown"])
+        self.assertEqual(report["deferred_issues"], 0)
+        self.assertEqual(report["tasks"], [])
+        self.assertEqual(self.github.snapshots, 0)
         self.assertFalse(self.state.exists())
+
+    def test_skip_assigned_cached_inventory_rechecks_and_suggests_an_inventory_continuation(self):
+        self.github.items = FixtureGitHub(6).items
+        for item in self.github.items:
+            item["assignees"] = []
+        self.invoke("issues", REPOSITORY, "--all")
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+        self.github.items[1]["state"] = "closed"
+        command = ("issues", REPOSITORY, "--from-cache", "--skip-assigned", "--max-tasks", "1")
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke(*command, "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([call.args[1] for call in live_issue.call_args_list], [1, 2, 3, 4, 5])
+        self.assertEqual([issue["number"] for issue in report["repositories"][0]["issues"]], [3, 4, 5])
+        self.assertEqual([item["issue"] for item in report["skipped"]], [1, 2])
+        self.assertEqual(report["deferred_issues"], 1)
+        arguments = shlex.split(report["next_command"])[3:]
+        self.assertIn("--skip-assigned", arguments)
+        self.assertNotIn("--prepare", arguments)
+        self.assertNotIn("--enqueue", arguments)
+        code, resumed = self.invoke(*arguments)
+        self.assertEqual(code, 0, resumed)
+        self.assertEqual([issue["number"] for issue in resumed["repositories"][0]["issues"]], [6])
+        self.assertEqual(self.github.snapshots, 0)
+
+    def test_assignment_inventory_next_command_preserves_the_repository_limit(self):
+        code, report = self.invoke("issues", REPOSITORY, "--skip-assigned", "--repo-limit", "30")
+        self.assertEqual(code, 0, report)
+        arguments = shlex.split(report["next_command"])[3:]
+        self.assertEqual(arguments[arguments.index("--repo-limit") + 1], "30")
+        self.assertNotIn("--prepare", arguments)
 
     def test_new_comments_between_scan_and_preparation_keep_valid_coverage(self):
         self.github.items[0]["comments"] = 1

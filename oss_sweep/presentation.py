@@ -405,7 +405,7 @@ def render(data: dict) -> str:
             else:
                 lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
         if data.get("skip_assigned"):
-            lines.append("Assignment filter enabled. Tasks require a known, unassigned issue.")
+            lines.append("Assignment filter enabled. Eligible issues have a known unassigned status.")
         if checks:
             lines.append(f"Cached assignment checks: {_number(checks['made'])} of {_number(checks['limit'])}.")
             if checks["continuations"]:

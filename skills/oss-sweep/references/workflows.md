@@ -47,7 +47,7 @@ Select `--state open|closed|all`, repeat `--label` for labels that must all matc
 
 `--from-cache` considers all matching cached records; the live enumeration `--limit` does not truncate them. New cached task preparation re-fetches current issue state/labels, skipping issues that no longer match, and can read source/comments. It is not a fully offline mode.
 
-Add `--skip-assigned` to `--prepare` or `--enqueue` to require a known, unassigned issue before creating or reusing a task. Cached runs verify state, labels and assignment from GitHub, with five lookups per task slot and a cap of 1,000 per invocation. If the lookup budget is reached, use the targeted `--issue` commands in `assignment_checks.continuations` to check later issues.
+Add `--skip-assigned` to show only issues with a known unassigned status, or use it with `--prepare` or `--enqueue` before creating or reusing a task. Live inventories use assignment data already in the response. Cached runs verify state, labels and assignment from GitHub, with five lookups per `--max-tasks` slot and a cap of 1,000 per invocation. Use the targeted `--issue` commands in `assignment_checks.continuations` to check later issues.
 
 Repeated `--prepare` batches skip already-prepared host work. `--enqueue` can queue existing prepared-but-not-enqueued tasks without rebuilding them; their earlier issue/source context remains in force. Comment updates do not silently create another job. Inspect that context before relying on it. `--refresh` explicitly regenerates context and pins source again.
 
