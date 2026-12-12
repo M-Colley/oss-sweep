@@ -386,13 +386,20 @@ def render(data: dict) -> str:
         lines = ["GitHub issue inventory" + (" and task preparation" if status == "issues_prepared" else "") + ". Zero model calls."]
         lines.append(f"Issues read: {_number(data.get('issues_seen', 0))}; task(s) in this batch: {len(data.get('tasks', []))}.")
         if data.get("deferred_issues"):
-            lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
-            if data.get("preparation_resume_command"):
-                lines.append("  Continue preparation with " + _text(data["preparation_resume_command"], 2000))
+            screening = data.get("link_screened")
+            if screening:
+                lines.append(f"Deferred by the link-check limit: {_number(data['deferred_issues'])}.")
+            else:
+                lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
+            resume_key = "link_screen_resume_command" if screening else "preparation_resume_command"
+            if data.get(resume_key):
+                lines.append("  Continue with " + _text(data[resume_key], 2000))
         for scan in data.get("repositories", []):
             lines.append(_text(scan.get("repository")) + f": {_number(scan.get('returned', 0))} issue(s); " +
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
             lines.append("  Coverage: " + _text(scan.get("coverage", ""), 1000))
+            if data.get("link_screened"):
+                lines.append(f"  No open linked PR found for {len(scan.get('issues', []))} issue(s).")
             for issue in scan.get("issues", [])[:5]:
                 lines.append("  #" + _number(issue.get("number")) + " " + _text(issue.get("title"), 160))
             if len(scan.get("issues", [])) > 5:
