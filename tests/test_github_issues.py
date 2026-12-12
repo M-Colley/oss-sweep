@@ -34,10 +34,11 @@ class FakeResponse(io.BytesIO):
     status = 200
 
 
-def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="", reporter=None):
+def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="", reporter=None, comments=()):
     return {"data": {"repository": {"isPrivate": False, "isArchived": False, "isDisabled": False,
                 "issue": {"url": f"https://github.com/{REPOSITORY}/issues/7", "bodyHTML": body,
                           "author": {"login": reporter} if reporter else None,
+                          "comments": {"nodes": list(comments)},
                           "closedByPullRequestsReferences": {"nodes": list(closing)},
                           "timelineItems": {"nodes": list(timeline), "pageInfo": {
                               "hasNextPage": next_cursor is not None, "endCursor": next_cursor}}}}}}
@@ -45,6 +46,10 @@ def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="
 
 def pull_reference(number, repo=REPOSITORY):
     return f'<a data-hovercard-type="pull_request" href="https://github.com/{repo}/pull/{number}">#{number}</a>'
+
+
+def rendered_comment(body, author="contributor", *, minimized=False):
+    return {"bodyHTML": body, "author": {"login": author} if author else None, "isMinimized": minimized}
 
 
 def pull_response(number, reporter, state="open"):
@@ -162,6 +167,66 @@ class GitHubIssuesTests(unittest.TestCase):
                 self.assertIsNone(client.open_linked_pull_request(REPOSITORY, 7))
             self.assertEqual([call.args[0] for call in get.call_args_list],
                              [f"/repos/{REPOSITORY}/pulls/14", f"/repos/{REPOSITORY}/pulls/13"])
+
+    def test_issue_comment_recognizes_an_open_pr_announced_by_its_author(self):
+        client = GitHubClient()
+        announcement = rendered_comment(
+            f"<p>PR is up: {pull_reference(12)}</p><p>The regression passed.</p>", "Contributor"
+        )
+        followup = rendered_comment(f"<p>Fixed in {pull_reference(12)}.</p>", "Contributor")
+        response = pull_request_link_response(comments=[announcement, followup])
+        with patch.object(client, "_request_json", return_value=response) as request:
+            with patch.object(client, "get", return_value=pull_response(12, "contributor")) as get:
+                self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7),
+                                 f"https://github.com/{REPOSITORY}/pull/12")
+            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+        self.assertEqual(request.call_args.kwargs["payload"]["variables"]["commentLimit"], 10)
+
+    def test_issue_comments_ignore_context_hidden_links_and_other_authors(self):
+        client = GitHubClient()
+        comments = [
+            rendered_comment(f"<p>See {pull_reference(11)} for context.</p>"),
+            rendered_comment(f"<blockquote>PR is up: {pull_reference(12)}</blockquote>"),
+            rendered_comment(f"<p>No, this is not a fix implemented in {pull_reference(13)}.</p>"),
+            rendered_comment(f"<p>PR is up: {pull_reference(14)}</p>", minimized=True),
+            rendered_comment(f"<p>PR is up: {pull_reference(15, 'other/project')}</p>"),
+            rendered_comment(f"<p>PR is up: {pull_reference(16)}</p>", author=None),
+            rendered_comment(f"<p>PR is up: {pull_reference(17)}</p>"),
+            rendered_comment(f"<p>PR is up: {pull_reference(18)}</p>"),
+            rendered_comment(
+                f"<p>I opened a pull request: {pull_reference(19)} for a typo, unrelated to this issue.</p>"
+            ),
+            rendered_comment(f"<p>The unrelated documentation typo was fixed in {pull_reference(20)}.</p>"),
+        ]
+        with patch.object(client, "_request_json", side_effect=[
+            pull_request_link_response(comments=comments, next_cursor="more"),
+            pull_request_link_response(),
+        ]) as request:
+            with patch.object(client, "get", side_effect=[
+                pull_response(18, "contributor", state="closed"), pull_response(17, "another-author"),
+            ]) as get:
+                self.assertIsNone(client.open_linked_pull_request(REPOSITORY, 7))
+            self.assertEqual([call.args[0] for call in get.call_args_list],
+                             [f"/repos/{REPOSITORY}/pulls/18", f"/repos/{REPOSITORY}/pulls/17"])
+        self.assertEqual([call.kwargs["payload"]["variables"]["readComments"] for call in request.call_args_list],
+                         [True, False])
+
+    def test_issue_comment_and_description_share_the_pr_lookup_limit(self):
+        client = GitHubClient()
+        body = f"<p>A fix is proposed in {pull_reference(12)}.</p>"
+        comments = [rendered_comment(f"<p>PR is up: {pull_reference(number)}</p>")
+                    for number in range(13, 18)]
+        response = pull_request_link_response(body=body, comments=comments)
+        with patch.object(client, "_request_json", return_value=response):
+            closed = [pull_response(number, "contributor", state="closed") for number in (12, 17, 16, 15, 14)]
+            with patch.object(client, "get", side_effect=closed) as get:
+                with self.assertRaisesRegex(GitHubError, "exceed the pull request lookup limit"):
+                    client.open_linked_pull_request(REPOSITORY, 7)
+                self.assertEqual(get.call_count, 5)
+            with patch.object(client, "get", return_value=pull_response(12, "other-author")) as get:
+                self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7),
+                                 f"https://github.com/{REPOSITORY}/pull/12")
+                get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
 
     def test_issue_description_checks_pr_identity_and_defers_excess_links(self):
         client = GitHubClient()

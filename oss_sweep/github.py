@@ -27,10 +27,12 @@ class _NoRedirect(HTTPRedirectHandler):
 
 PR_REFERENCE_PAGE_SIZE = 25
 MAX_PR_REFERENCE_PAGES = 3
-MAX_ISSUE_BODY_PR_REFERENCES = 5
+MAX_ISSUE_PR_LOOKUPS = 5
+MAX_ISSUE_PR_COMMENTS = 10
 
 _LINKED_PR_QUERY = """
-query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String) {
+query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String,
+      $commentLimit: Int!, $readComments: Boolean!) {
   repository(owner: $owner, name: $name) {
     isPrivate
     isArchived
@@ -39,6 +41,9 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
       url
       bodyHTML
       author { login }
+      comments(last: $commentLimit) @include(if: $readComments) {
+        nodes { author { login } bodyHTML isMinimized }
+      }
       closedByPullRequestsReferences(first: 1, includeClosedPrs: false) {
         nodes {
           number
@@ -138,12 +143,18 @@ class _IssueWorkLink(_BodyLinks):
             self.found = True
 
 
-class _IssueBodyPullRequests(_BodyLinks):
-    """Collect resolved same-repository PR references from the current issue body."""
+class _IssuePullRequests(_BodyLinks):
+    """Collect rendered same-repository PR links and their accompanying claims."""
 
     _claim = re.compile(
         r"\b(?:(?:fix|patch|solution)\s+(?:(?:is|was)\s+)?"
         r"(?:proposed|implemented|available)\s+in|(?:fixed|resolved|addressed)\s+(?:in|by))\s*$",
+        re.IGNORECASE,
+    )
+
+    _announcement = re.compile(
+        r"^\s*(?:(?:(?:the|my)\s+)?(?:pr|pull\s+request)\s+is\s+(?:up|open)"
+        r"|I\s+(?:opened|submitted)\s+(?:(?:a|the|my)\s+)?(?:pr|pull\s+request))\s*:?\s*$",
         re.IGNORECASE,
     )
 
@@ -153,12 +164,33 @@ class _IssueBodyPullRequests(_BodyLinks):
         r"(?:\s+(?:in|by))?)\s*$", re.IGNORECASE,
     )
 
-    def __init__(self, repo):
+    def __init__(self, repo, *, from_comment=False):
         super().__init__()
+        self.from_comment = from_comment
         self.url = re.compile(rf"https://github\.com/{re.escape(repo)}/pull/([1-9][0-9]{{0,9}})", re.IGNORECASE)
         self.references = {}
+        self.pending_announcement = None
+        self.announcement_link_closed = False
+
+    def handle_endtag(self, tag):
+        if self.pending_announcement is not None:
+            if tag == "a":
+                self.announcement_link_closed = True
+            elif tag in self._boundary:
+                if self.announcement_link_closed:
+                    self._record(self.pending_announcement, True)
+                self.pending_announcement = None
+        super().handle_endtag(tag)
+
+    def handle_data(self, data):
+        if (self.pending_announcement is not None and self.announcement_link_closed
+                and data.strip(" \t\n\r.!")):
+            self.pending_announcement = None
+        super().handle_data(data)
 
     def visit_link(self, attrs):
+        self.pending_announcement = None
+        self.announcement_link_closed = False
         if attrs.get("data-hovercard-type") != "pull_request" or self._not_claim.search(self.prefix):
             return
         matched = self.url.fullmatch(attrs.get("href") or "")
@@ -167,11 +199,19 @@ class _IssueBodyPullRequests(_BodyLinks):
         number = int(matched[1])
         if number > 2**31 - 1:
             return
+        if self.from_comment:
+            if self._announcement.fullmatch(self.prefix) or self._claim.fullmatch(self.prefix.strip()):
+                self.pending_announcement = number
+            return
         claim = self._claim.search(self.prefix)
         proposed = bool(claim and not self._negation.search(self.prefix[:claim.start()]))
+        self._record(number, proposed)
+
+    def _record(self, number, proposed):
         self.references[number] = proposed or self.references.get(number, False)
-        if len(self.references) > MAX_ISSUE_BODY_PR_REFERENCES:
-            raise GitHubError("Issue description exceeds the pull request lookup limit; inspect its links manually")
+        if len(self.references) > MAX_ISSUE_PR_LOOKUPS:
+            source = "Issue comment" if self.from_comment else "Issue description"
+            raise GitHubError(f"{source} exceeds the pull request lookup limit; inspect its links manually")
 
 
 def validate_repo(repo: str) -> str:
@@ -479,7 +519,7 @@ class GitHubClient:
         return open_pr
 
     def linked_work_pull_requests(self, repo: str, number: int) -> tuple[str | None, dict | None]:
-        """Find an open claim, or the newest merged claim from the issue timeline."""
+        """Find an open claim or the newest merged timeline claim."""
         owner, name = validate_repo(repo).split("/")
         _integer(number, "Issue number", 1, 2**31 - 1)
         issue_url = f"https://github.com/{repo}/issues/{number}"
@@ -489,7 +529,8 @@ class GitHubClient:
             result = self._request_json("/graphql", payload={
                 "query": _LINKED_PR_QUERY,
                 "variables": {"owner": owner, "name": name, "number": number,
-                              "limit": PR_REFERENCE_PAGE_SIZE, "after": after},
+                              "limit": PR_REFERENCE_PAGE_SIZE, "after": after,
+                              "commentLimit": MAX_ISSUE_PR_COMMENTS, "readComments": after is None},
             })
             if not isinstance(result, dict) or result.get("errors"):
                 raise GitHubError("GitHub could not verify the issue's pull request links")
@@ -520,7 +561,7 @@ class GitHubClient:
                     if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
                         merged = linked_pr
                 if after is None:
-                    linked_url = self._open_issue_body_pull_request(repo, issue)
+                    linked_url = self._open_issue_pull_request(repo, issue)
                     if linked_url:
                         return linked_url, None
                 page = timeline["pageInfo"]
@@ -536,28 +577,60 @@ class GitHubClient:
                 raise GitHubError("GitHub did not provide verifiable public pull request link data") from None
         raise GitHubError("GitHub pull request reference search reached its page limit; inspect open pull requests manually")
 
-    def _open_issue_body_pull_request(self, repo, issue):
-        links = _IssueBodyPullRequests(repo)
+    def _open_issue_pull_request(self, repo, issue):
+        links = _IssuePullRequests(repo)
         links.feed(issue["bodyHTML"])
         links.close()
         reporter = (issue["author"] or {}).get("login")
+        checked = {}
         for number, proposed in links.references.items():
             if not proposed and not reporter:
                 continue
-            pr = self.get(f"/repos/{repo}/pulls/{number}")
-            url = f"https://github.com/{repo}/pull/{number}"
-            destination = pr["base"]["repo"]
-            if (type(pr["number"]) is not int or pr["number"] != number
-                    or pr["html_url"].casefold() != url.casefold()
-                    or destination["full_name"].casefold() != repo.casefold()
-                    or destination["private"] is not False
-                    or pr["state"] not in ("open", "closed")):
-                raise ValueError
-            author = (pr["user"] or {}).get("login")
-            same_author = isinstance(reporter, str) and isinstance(author, str) and reporter.casefold() == author.casefold()
-            if pr["state"] == "open" and (proposed or same_author):
+            checked[number] = self._issue_reference_pull_request(repo, number)
+            url, author = checked[number]
+            if url and (proposed or reporter.casefold() == author):
+                return url
+        for number, commenter in self._issue_comment_claims(repo, issue["comments"]["nodes"]):
+            if number not in checked:
+                if len(checked) >= MAX_ISSUE_PR_LOOKUPS:
+                    raise GitHubError("Issue links exceed the pull request lookup limit; inspect them manually")
+                checked[number] = self._issue_reference_pull_request(repo, number)
+            url, author = checked[number]
+            if url and author == commenter:
                 return url
         return None
+
+    def _issue_reference_pull_request(self, repo, number):
+        pr = self.get(f"/repos/{repo}/pulls/{number}")
+        url = f"https://github.com/{repo}/pull/{number}"
+        destination = pr["base"]["repo"]
+        if (type(pr["number"]) is not int or pr["number"] != number
+                or pr["html_url"].casefold() != url.casefold()
+                or destination["full_name"].casefold() != repo.casefold()
+                or destination["private"] is not False
+                or pr["state"] not in ("open", "closed")):
+            raise ValueError
+        author = (pr["user"] or {}).get("login")
+        return url if pr["state"] == "open" else None, author.casefold() if isinstance(author, str) else None
+
+    @staticmethod
+    def _issue_comment_claims(repo, comments):
+        if not isinstance(comments, list) or len(comments) > MAX_ISSUE_PR_COMMENTS:
+            raise ValueError
+        for comment in reversed(comments):
+            minimized = comment["isMinimized"]
+            if type(minimized) is not bool:
+                raise ValueError
+            if minimized:
+                continue
+            author = (comment["author"] or {}).get("login")
+            if not isinstance(author, str) or not author:
+                continue
+            links = _IssuePullRequests(repo, from_comment=True)
+            links.feed(comment["bodyHTML"])
+            links.close()
+            for number in links.references:
+                yield number, author.casefold()
 
     @staticmethod
     def _linked_timeline_pull_request(event, repo, issue_url):
