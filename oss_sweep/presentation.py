@@ -487,12 +487,20 @@ def render(data: dict) -> str:
     elif status in ("issues_scanned", "issues_prepared"):
         lines = ["GitHub issue inventory" + (" and task preparation" if status == "issues_prepared" else "") + ". Zero model calls."]
         lines.append(f"Issues read: {_number(data.get('issues_seen', 0))}; task(s) in this batch: {len(data.get('tasks', []))}.")
+        if data.get("rate_limited"):
+            lines.append("The scan stopped at GitHub's rate limit. Retry when the limit resets.")
         checks = data.get("assignment_checks", {})
+        screening = data.get("link_screened")
         if data.get("deferred_issues"):
             if checks.get("continuations"):
                 lines.append(f"Deferred by the cached assignment check limit: {_number(data['deferred_issues'])}.")
+            elif screening:
+                lines.append(f"Deferred by the link-check limit: {_number(data['deferred_issues'])}.")
             else:
                 lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
+            resume_key = "link_screen_resume_command" if screening else "preparation_resume_command"
+            if data.get(resume_key):
+                lines.append("  Continue with " + _text(data[resume_key], 2000))
         if data.get("skip_assigned"):
             lines.append("Assignment filter enabled. Eligible issues have a known unassigned status.")
         if checks:
@@ -503,6 +511,8 @@ def render(data: dict) -> str:
             lines.append(_text(scan.get("repository")) + f": {_number(scan.get('returned', 0))} issue(s); " +
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
             lines.append("  Coverage: " + _text(scan.get("coverage", ""), 1000))
+            if data.get("link_screened"):
+                lines.append(f"  No open linked PR found for {len(scan.get('issues', []))} issue(s).")
             for issue in scan.get("issues", [])[:5]:
                 lines.append("  #" + _number(issue.get("number")) + " " + _text(issue.get("title"), 160) +
                              " | " + _assignee_status(issue.get("assignees")))
@@ -526,6 +536,17 @@ def render(data: dict) -> str:
             for item in data["skipped"][:_LIST_LIMIT]:
                 if "requested_base_branch" in item:
                     lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " " + _text(item["reason"]))
+            linked = [item for item in data["skipped"] if item.get("pull_request")]
+            for item in linked[:_LIST_LIMIT]:
+                lines.append("  Skipped " + _text(item["repository"]) + " #" + _number(item["issue"]) +
+                             " because GitHub linked the open PR " + _text(item["pull_request"]) + ".")
+        merged = data.get("merged_pull_requests", [])
+        if merged:
+            lines.append("Merged PRs claim work on " + _number(len(merged)) + " issue(s). Verify the current behavior before starting a patch.")
+            for item in merged[:_LIST_LIMIT]:
+                lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " | " +
+                             _text(item["pull_request"]) + " merged into " + _text(item["base_branch"]) +
+                             " on " + _text(item["merged_at"][:10]) + ".")
         for failure in data.get("failures", [])[:_LIST_LIMIT]:
             lines.append("Could not prepare/read " + _text(failure.get("repository")) +
                          (" #" + _number(failure["issue"]) if "issue" in failure else "") + ": " + _text(failure.get("error")))
