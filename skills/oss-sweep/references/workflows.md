@@ -127,3 +127,31 @@ Copy the exported forms before editing. Verify the actual baseline failure, pass
 On the coordinator, record real maintainer consent with `gate enroll URL --limit 1 --consent REFERENCE`. Use `gate reserve` with the same arguments as `gate check` plus `--external-count N`. Count today's external campaign PRs, including drafts, for that project. The maximum is ten per UTC day. Reserve once, reconcile any prior slot and follow the authorized publication workflow. Use `gate pause URL` to block new slots. These commands leave upstream projects unchanged.
 
 Run `monitor --desktop --inbox PR-Inbox.html` on the signed-in operator PC and inspect `alerts` for current interventions. Check coverage before claiming every authored GitHub PR was reviewed.
+
+## Triage failing checks on a pull request
+
+Classify each failing check before fixing anything. The command is read-only. It reads the pull request diff, the failing check runs, their annotations and the same checks on the latest base branch commits.
+
+```text
+python LAUNCHER --json ci-triage OWNER/REPO#N
+```
+
+Verdicts, first match wins:
+
+- `added_lines`: a warning or failure annotation falls on a line the pull request added.
+- `also_fails_on_base`: the same check, or the same check in another matrix variant, failed on a recent base commit.
+- `unchanged_lines_only`: every counted annotation is a warning, at least one is on a line the pull request did not add, and none is on an added line.
+- `only_on_pr`: the same check, or a matrix variant of it, completed without failing on a recent base commit.
+- `workflow_fails_on_base`: only a check of the same workflow matched, and it failed on a recent base commit.
+- `no_baseline`: none of the above applies. Read the log.
+
+Limits:
+
+- Line intersection applies to lint, format and type checks. A test failure can land on an unchanged line that the pull request's source change broke.
+- Annotations on the path `.github` or an empty path, and notice-level annotations, are counted and never used as evidence.
+- Base comparison uses the latest results among the last 5 commits of the base branch.
+- `also_fails_on_base` and `workflow_fails_on_base` do not show that the pull request added no new failure, so compare details before dismissing.
+- GitHub Actions keeps at most 10 annotations of each level per step. `possibly_truncated` marks runs at that limit, and such runs never get `unchanged_lines_only`.
+- Files without a patch in the diff cannot be classified by line.
+- Reads stop at 30 pages of files and 10 pages of checks. A `warnings` entry reports a reached cap.
+- If GitHub fails for one pull request, that pull request gets an `error` entry, the others are still reported and the exit status is 2.
