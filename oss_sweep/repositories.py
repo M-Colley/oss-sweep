@@ -144,9 +144,6 @@ class RepositoryStore:
         handle = self.lock_path.open("a+b")
         acquired = False
         try:
-            if handle.seek(0, os.SEEK_END) == 0:
-                handle.write(b"\0")
-                handle.flush()
             deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
             while not acquired:
                 try:
@@ -163,6 +160,11 @@ class RepositoryStore:
                     if remaining <= 0:
                         raise ValueError("Repository registry is busy; try again after the other writer finishes") from None
                     time.sleep(min(0.05, remaining))
+            # Windows can lock byte zero beyond EOF. Only the lock owner may
+            # write the marker that older clients expect on subsequent opens.
+            if handle.seek(0, os.SEEK_END) == 0:
+                handle.write(b"\0")
+                handle.flush()
             yield
         finally:
             try:
