@@ -92,6 +92,11 @@ class BudgetLedger:
             columns = tuple(r[1] for r in conn.execute("PRAGMA table_info(reservations)"))
             if columns != _COLUMNS:
                 raise ValueError("Unsupported budget database columns")
+            # Existing v1 ledgers gain the same small, ordered index on first open.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS reservations_pending "
+                "ON reservations(created_at, id) WHERE status = 'reserved'"
+            )
 
     @contextmanager
     def _transaction(self):
@@ -124,25 +129,32 @@ class BudgetLedger:
         used = dict.fromkeys(self.caps, 0)
         reserved = dict.fromkeys(self.caps, 0)
         outstanding = []
-        rows = conn.execute(
-            "SELECT * FROM reservations WHERE period_start = ? OR status = 'reserved' "
-            "ORDER BY created_at, id", (start,)
-        )
-        for row in rows:
-            if row["status"] == "reserved":
-                reserved["tokens"] += row["reserved_tokens"]
-                reserved["microusd"] += row["reserved_microusd"]
-                reserved["jobs"] += 1
-                outstanding.append({
-                    "id": row["id"], "job_key": row["job_key"],
+        # Each query uses its own index within the same transaction. Sum in
+        # Python because actual charges can overrun SQLite's integer range.
+        for tokens, microusd in conn.execute(
+            "SELECT actual_tokens, actual_microusd FROM reservations "
+            "WHERE period_start = ? AND status = 'settled'",
+            (start,),
+        ):
+            used["tokens"] += tokens
+            used["microusd"] += microusd
+            used["jobs"] += 1
+        for row in conn.execute(
+            "SELECT id, job_key, period_start, reserved_tokens, reserved_microusd "
+            "FROM reservations WHERE status = 'reserved' ORDER BY created_at, id"
+        ):
+            reserved["tokens"] += row["reserved_tokens"]
+            reserved["microusd"] += row["reserved_microusd"]
+            reserved["jobs"] += 1
+            outstanding.append(
+                {
+                    "id": row["id"],
+                    "job_key": row["job_key"],
                     "period_start": row["period_start"],
                     "tokens": row["reserved_tokens"],
                     "microusd": row["reserved_microusd"],
-                })
-            else:
-                used["tokens"] += row["actual_tokens"]
-                used["microusd"] += row["actual_microusd"]
-                used["jobs"] += 1
+                }
+            )
         return {
             "period_start": start, "period_end": end, "caps": dict(self.caps),
             "used": used, "reserved": reserved,
