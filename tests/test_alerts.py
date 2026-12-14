@@ -1,6 +1,8 @@
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -144,6 +146,69 @@ class PullRequestMonitorTests(unittest.TestCase):
             alert["key"].rsplit(":", 1)[1]
             for alert in AlertStore(self.state).list(active_only=True)
         }
+
+    def test_store_connections_scale_with_pages_instead_of_pulls(self):
+        connect = AlertStore._connect
+        pulls = [
+            pr(i, checks="FAILURE" if i % 5 == 0 else "PENDING") for i in range(1, 51)
+        ]
+        with patch.object(
+            AlertStore, "_connect", autospec=True, side_effect=connect
+        ) as opened:
+            self.scan(pr())
+            one_page = opened.call_count
+            opened.reset_mock()
+            result = self.scan(*pulls)
+            self.assertEqual(result["checked"], 50)
+            self.assertEqual(len(result["alerts"]), 10)
+            self.assertEqual(opened.call_count, one_page)
+            opened.reset_mock()
+            client = FakeGitHub(
+                {None: page(*pulls, next_page="next"), "next": page(pr(51))}
+            )
+            result = monitor_pull_requests(self.state, client=client)
+            self.assertEqual(result["alerts"], [])
+            self.assertLessEqual(opened.call_count, one_page + 1)
+
+    def test_checkpoint_failure_rolls_back_alerts_and_allows_retry(self):
+        store = AlertStore(self.state)
+        client = FakeGitHub({None: page(pr(checks="FAILURE"), next_page="next")})
+        with closing(sqlite3.connect(store.path)) as connection:
+            connection.execute("""
+                CREATE TRIGGER reject_checkpoint BEFORE INSERT ON monitor_progress
+                BEGIN SELECT RAISE(ABORT, 'checkpoint failed'); END
+            """)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "checkpoint failed"):
+                monitor_pull_requests(self.state, client=client, max_pages=1)
+            self.assertEqual(store.list(), [])
+            connection.execute("DROP TRIGGER reject_checkpoint")
+        result = monitor_pull_requests(self.state, client=client, max_pages=1)
+        self.assertEqual(client.inventory_reads, [None, None])
+        self.assertEqual(len(result["alerts"]), 1)
+
+    def test_discussion_reads_leave_the_worker_database_writable(self):
+        store = AlertStore(self.state)
+        client = FakeGitHub(
+            {
+                None: page(
+                    pr(checks="FAILURE"),
+                    pr(
+                        2, discussion=timeline(comment("bot", bot=True), before="older")
+                    ),
+                )
+            }
+        )
+
+        def read(*args):
+            with closing(sqlite3.connect(store.path, timeout=0)) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+            store.record("worker:outage", "Check worker.")
+            return timeline(comment("maintainer"))
+
+        with patch.object(client, "discussion", side_effect=read):
+            result = monitor_pull_requests(self.state, client=client)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.active_kinds(), {"ci", "discussion", "outage"})
 
     @patch("oss_sweep.alerts._notify_desktop", return_value=True)
     def test_actionable_events_deduplicate_in_a_single_desktop_popup(self, notify):
