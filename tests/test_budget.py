@@ -54,6 +54,73 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaises(BudgetExceeded):
             self.ledger.reserve(0, 0, "next")
 
+    def test_combined_overruns_above_sqlite_integer_range_still_block_work(self):
+        first = self.ledger.reserve(1, 1, "one")
+        second = self.ledger.reserve(1, 1, "two")
+        maximum = 2**63 - 1
+        self.ledger.settle(first, maximum, maximum)
+        self.ledger.settle(second, 1, 2)
+        self.assertEqual(
+            self.ledger.summary()["used"],
+            dict(tokens=maximum + 1, microusd=maximum + 2, jobs=2),
+        )
+        with self.assertRaises(BudgetExceeded):
+            self.make_ledger(weekly_jobs=3).reserve(0, 0, "next")
+
+    def test_existing_v1_ledger_keeps_history_and_order_on_reopen(self):
+        ledger = self.make_ledger(weekly_jobs=10)
+        old = [ledger.reserve(10, 100, key) for key in ("previous-a", "previous-b")]
+        ledger.fail_closed(ledger.reserve(5, 50, "previous-unknown"))
+        self.time += timedelta(weeks=1)
+        current = ledger.reserve(20, 200, "current")
+        ledger.fail_closed(ledger.reserve(30, 300, "current-unknown"))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("DROP INDEX IF EXISTS reservations_pending")
+            original = db.execute("SELECT * FROM reservations ORDER BY id").fetchall()
+
+        for _ in range(2):
+            ledger = self.make_ledger(weekly_jobs=10)
+            summary = ledger.summary()
+            self.assertEqual(summary["used"], dict(tokens=30, microusd=300, jobs=1))
+            self.assertEqual(summary["reserved"], dict(tokens=40, microusd=400, jobs=3))
+            self.assertEqual(
+                [row["id"] for row in summary["outstanding_reservations"]],
+                sorted(old) + [current],
+            )
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(
+                db.execute("SELECT * FROM reservations ORDER BY id").fetchall(),
+                original,
+            )
+        with self.assertRaises(DuplicateJob):
+            ledger.reserve(0, 0, "previous-unknown")
+        with self.assertRaises(BudgetExceeded):
+            ledger.reserve(31, 0, "over")
+        ledger.settle(old[0], 3, 30)
+        ledger.reserve(31, 0, "over")
+
+    def test_reopened_summary_skips_settled_history(self):
+        stamp = self.ledger.summary()["period_start"]
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("DROP INDEX IF EXISTS reservations_pending")
+            db.executemany(
+                "INSERT INTO reservations VALUES(?,?,?,1,1,1,1,'settled',?,?)",
+                ((str(i), str(i), stamp, stamp, stamp) for i in range(5000)),
+            )
+        self.time += timedelta(weeks=1)
+        ledger = self.make_ledger()
+        ledger.reserve(10, 20, "active")
+        with ledger._transaction() as db:
+            # Abort a scan of the 5,000 old rows. The indexed queries need
+            # fewer than 100 SQLite steps for this fixture.
+            db.set_progress_handler(lambda: 1, 5000)
+            try:
+                summary = ledger._summary(db, self.time)
+            finally:
+                db.set_progress_handler(None, 0)
+        self.assertEqual(summary["remaining"], dict(tokens=90, microusd=980, jobs=1))
+
     def test_pending_reservations_carry_over_until_settlement(self):
         ledger = self.make_ledger(weekly_jobs=1)
         rid = ledger.reserve(80, 800, "previous-week")

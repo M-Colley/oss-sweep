@@ -181,6 +181,19 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
         self.assertEqual(groups["groups"]["search"], ["owner/found"])
         self.assertEqual(groups["groups"]["default"], ["owner/found"])
 
+    def test_starred_discovery_saves_to_the_existing_repository_registry(self):
+        self.github.starred = Mock(return_value={"starred_by": "M-Colley", "returned": 1,
+                                                "repositories": [{"repository": "owner/starred"}]})
+
+        code, grouped = self.invoke("discover", "--starred-by", "M-Colley", "--limit", "25", "--group", "stars")
+
+        self.assertEqual(code, 0, grouped)
+        self.assertEqual(grouped["saved_count"], 1)
+        self.github.starred.assert_called_once_with("M-Colley", 25, start_page=1, start_offset=0)
+        self.github.discover.assert_not_called()
+        _, groups = self.invoke("repos", "list")
+        self.assertEqual(groups["groups"]["stars"], ["owner/starred"])
+
     def test_batch_prepare_combines_groups_exclusions_and_explicit_url_without_mutating_selection(self):
         self.add("owner/a", "owner/b", group="core")
         self.add("owner/b", "owner/c", group="other")
@@ -204,12 +217,25 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 2, worker)
         self.assertIn("configuration", worker["error"].lower())
 
-    def test_config_exclusions_apply_to_explicit_and_saved_repositories(self):
+    def test_config_exclusions_apply_to_explicit_and_saved_starred_repositories(self):
         policy = self.root / "campaign.toml"
         policy.write_text(cli.DEFAULT_CONFIG.replace(
             "exclude = []", 'exclude = ["Blocked-Org/*", "https://github.com/skip/one"]',
         ), encoding="utf-8")
-        self.add("blocked-org/saved", "skip/one", "skip/two", "owner/allowed", group="campaign")
+        candidates = ["blocked-org/saved", "skip/one", "skip/two", "owner/allowed"]
+        self.github.starred = Mock(
+            return_value={"repositories": [{"repository": name} for name in candidates]}
+        )
+        code, saved = self.invoke(
+            "discover",
+            "--starred-by",
+            "example",
+            "--group",
+            "campaign",
+            config=policy,
+        )
+        self.assertEqual(code, 0, saved)
+        self.assertEqual(saved["saved_count"], len(candidates))
         before = self.registry.read_bytes()
 
         code, prepared = self.invoke(
