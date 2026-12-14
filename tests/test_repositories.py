@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -167,6 +168,24 @@ class RepositoryStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "registry is busy"):
                 other.add(["owner/repo"])
         self.assertFalse(self.path.exists())
+
+    def test_busy_empty_sidecar_is_left_untouched_until_lock_release(self):
+        # Pause the first writer between locking the sidecar and populating it.
+        with self.store.lock_path.open("x+b") as owner:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(owner.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with patch.object(repositories, "LOCK_TIMEOUT_SECONDS", 0):
+                with self.assertRaisesRegex(ValueError, "registry is busy"):
+                    self.store.add(["owner/repo"])
+            self.assertEqual(self.store.lock_path.stat().st_size, 0)
+            self.assertFalse(self.path.exists())
+        self.assertEqual(self.store.add(["owner/repo"])["added"], ["owner/repo"])
 
     def test_invalid_arguments_and_oversized_imports_are_bounded(self):
         for values in ("owner/repo", [False], ["owner/repo", "owner/.."]):

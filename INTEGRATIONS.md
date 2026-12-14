@@ -92,7 +92,7 @@ The command accepts explicit repositories, saved `--group` selections and repeat
 
 Repeated `--prepare` batches skip already-prepared host work; `--enqueue` can reuse prepared tasks not yet enqueued. Reused tasks retain their earlier issue/source snapshot. Preparation failures are stored separately and skipped on subsequent batches. Retry a failed preparation deliberately with `issues OWNER/REPO --issue N --prepare --refresh`. Refresh also explicitly regenerates prepared context and pins source again; ordinary comment changes do not create another job automatically.
 
-`--max-tasks` bounds new or reusable tasks not already enqueued across the invocation, defaulting to 20. `--out` selects the scan manifest. `--dry-run` saves no manifest/tasks and updates neither catalog nor queue. Larger public scans can use the optional `GITHUB_TOKEN`, subject to GitHub rate limits. Questions, feature requests, blocked work and existing fixes still need triage; related PR/upstream verification remains a host-agent action.
+`--max-tasks` bounds new or reusable tasks not already enqueued across the invocation, defaulting to 20. `--out` selects the scan manifest. `--dry-run` saves no manifest/tasks and updates neither catalog nor queue. For larger public scans, set `GITHUB_TOKEN` or `GH_TOKEN` in the environment, subject to GitHub rate limits. A nonempty `GITHUB_TOKEN` takes precedence. Questions, feature requests, blocked work and existing fixes still need triage; related PR/upstream verification remains a host-agent action.
 
 If the user chooses the configured worker, replace `--prepare` with `--enqueue`, which implies preparation:
 

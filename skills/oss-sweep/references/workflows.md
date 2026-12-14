@@ -13,7 +13,7 @@ For another installation, check the launcher's `--help`. If the CLI is unavailab
 
 ## Choose and prepare work
 
-Use explicit repositories or saved groups. Names, GitHub HTTPS URLs and SSH clone addresses work. A bounded GitHub search can save candidates with `discover --query QUERY --group NAME`; imports accept a text list, JSON list, saved discovery or repository registry. Do not interpret a saved list as publication authority.
+Use explicit repositories or saved groups. Names, GitHub HTTPS URLs and SSH clone addresses work. A bounded GitHub search can save candidates with `discover --query QUERY --group NAME`. Use `discover --starred-by USER --group NAME` to save candidates from a user's public stars. Check the output for result or page limits. Imports accept a text list, JSON list, saved discovery or repository registry. Follow licenses and contribution policies, review feedback on the account's previous PRs before choosing issues, and apply any maintainer opt-outs to the selection.
 
 For a concrete issue:
 
@@ -46,6 +46,8 @@ The default inventory is up to 20 open issues per repository. `--all` paginates 
 Select `--state open|closed|all`, repeat `--label` for labels that must all match, or repeat `--issue N` for specific issue numbers. Issue bodies and discussion excerpts are bounded. Preparation includes up to three comments by default; `--comments` accepts at most five, and `--file` can supply relevant source/test paths.
 
 `--from-cache` considers all matching cached records; the live enumeration `--limit` does not truncate them. New cached task preparation re-fetches current issue state/labels, skipping issues that no longer match, and can read source/comments. It is not a fully offline mode.
+
+Add `--skip-assigned` to show only issues with a known unassigned status, or use it with `--prepare` or `--enqueue` before creating or reusing a task. Live inventories use assignment data already in the response. Cached runs verify state, labels and assignment from GitHub, with five lookups per `--max-tasks` slot and a cap of 1,000 per invocation. Use the targeted `--issue` commands in `assignment_checks.continuations` to check later issues.
 
 Repeated `--prepare` batches skip already-prepared host work. `--enqueue` can queue existing prepared-but-not-enqueued tasks without rebuilding them; their earlier issue/source context remains in force. Comment updates do not silently create another job. Inspect that context before relying on it. `--refresh` explicitly regenerates context and pins source again.
 
@@ -99,3 +101,29 @@ python LAUNCHER --json worker --max-jobs 1
 ```
 
 That route uses the configured Ollama/OpenAI provider, not the host conversation's model allowance. Honor the selected provider and budget; unknown request outcomes remain accounted for, and failed/uncertain work is not automatically replayed. A PR is a separate host-agent action, governed by the user's requested scope and the PR reference.
+
+## Multi-PC pilot
+
+Use one approved inventory and one coordinator. Replace the example batch below with a file assigned to this PC. Keep the local configuration, SQLite files and credentials on their originating machine.
+
+```text
+python LAUNCHER --json fleet inventory.txt --workers 10 --batch-size 20 --out plan-01
+python LAUNCHER --json --repos-file plan-01/pc-01-batch-0001.json issues --limit 5
+```
+
+Choose an applicable issue or reproduce a model-discovered failure on the base. Check related work before spending inference. Use exact source and test paths. For an existing trusted GitHub, GitLab or Codeberg mirror, use `bundle URL --checkout MIRROR --commit BASE_SHA --objective OBJECTIVE --file PATH`. Use a full commit ID.
+
+For configured workers, an OS scheduler can call `supervise --max-jobs 1 --desktop` periodically. A weekly wait resumes after reset. Explicit HTTP 429 refusals permit two delayed, separately budgeted retries. Inspect ambiguous failures and provider usage before using `supervise --resume` to dispatch other work.
+
+Commit the author agent's patch in an authorized checkout. Give a fresh reviewer the exported problem and diff without the author's conclusion. Use distinct public agent IDs. For a configured reviewer, `gate audit` with the same task, checkout and head requests a separate budgeted review. Preview with `--dry-run`.
+
+```text
+python LAUNCHER --json gate prepare TASK --checkout PROJECT --head HEAD_SHA
+python LAUNCHER --json gate check TASK --checkout PROJECT --head HEAD_SHA --review REVIEW_JSON --evidence EVIDENCE_JSON
+```
+
+Copy the exported forms before editing. Verify the actual baseline failure, passing head regression, passing suite and artifact for both Linux and Windows. Preserve exact commands, environments and exit codes. Resolve reviewer objections before advancing. Refresh both forms and review after any head change.
+
+On the coordinator, record real maintainer consent with `gate enroll URL --limit 1 --consent REFERENCE`. Use `gate reserve` with the same arguments as `gate check` plus `--external-count N`. Count today's external campaign PRs, including drafts, for that project. The maximum is ten per UTC day. Reserve once, reconcile any prior slot and follow the authorized publication workflow. Use `gate pause URL` to block new slots. These commands leave upstream projects unchanged.
+
+Run `monitor --desktop --inbox PR-Inbox.html` on the signed-in operator PC and inspect `alerts` for current interventions. Check coverage before claiming every authored GitHub PR was reviewed.

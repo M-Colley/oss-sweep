@@ -11,15 +11,15 @@ The initial scope is a Python 3.13+ CLI using the standard library:
 | Local baseline | Later stages |
 | --- | --- |
 | Discover public repositories through explicit GitHub queries | Shared campaign registry and dependency-aware discovery |
-| Save/share repository groups and prepare bounded multi-repository campaigns | Maintainer enrollment and shared campaign ownership |
+| Partition GitHub inventories into stable local batches and record consent on one coordinator | Authenticated maintainer enrollment and shared campaign ownership |
 | Inventory GitHub issues with resumable coverage and prepare issue-linked tasks | Independently verified issue triage and upstream PR/dependency analysis |
-| Prepare bounded source snapshots pinned to a commit | Sandboxed checkout, build, and test workers |
+| Verify cached GitHub blobs and prepare offline GitHub, GitLab and Codeberg bundles | Sandboxed checkout, build, and test workers |
 | Inventory dependency declarations and attach bounded public PyPI/npm release metadata | Constraint resolution, generated lockfiles and validated migrations |
-| Persist immutable task snapshots and claim them through a local worker | Shared scheduling across contributor installations |
+| Persist immutable tasks and supervise bounded batches across restarts | Shared scheduling across contributor installations |
 | Produce local reports and proposed unified diffs with Ollama or an OpenAI API key | Iterative repair with independently checked acceptance evidence |
 | Export/import tasks for a manually operated external agent, including Codex | Supported provider OAuth integrations |
 | Account for weekly tokens, USD, and jobs in local SQLite | Coordinator leases, contributor identities, and verifiable result exchange |
-| Leave upstream repositories unchanged | Maintainer-authorized draft PR submission |
+| Check independent reviews and external evidence, reserve local slots and monitor authored GitHub PRs | Maintainer-authorized draft PR submission |
 
 The local usability milestone provides a one-command offline demo, saved repository groups, guided provider/budget configuration, a non-inference `doctor`, readable output, explicit JSON output, multi-repository preparation, resumable issue inventories, dependency-upgrade planning, task exchange and bounded single-task or batch workers. Source planning and task exchange can run before initialization with default source limits. Model-backed workers require local provider/budget policy. The default worker processes one task; watching for new work is explicit and bounded.
 
@@ -44,7 +44,11 @@ Contributor policy + saved repository groups + discovery queries
                  |
        Review + proposed patch
                  |
-     Future sandbox validation -> human review -> authorized draft PR
+     Host implementation + independent review + external test results
+                 |
+       Evidence check + local draft + coordinator reservation
+                 |
+       Authorized publisher + read-only PR monitoring
 ```
 
 Each task should carry repository identity, commit SHA, campaign and target versions, selected source paths and hashes, omitted-file information, acceptance criteria, and a schema version. Issue-linked tasks also preserve bounded issue/discussion context and its coverage. Results should retain the task identity, model/provider, usage, patch, uncertainty, and validation evidence. Truncated context must remain visible so a reviewer can judge coverage.
@@ -59,13 +63,19 @@ Agents with terminal access can use the same CLI and explicit JSON output, or re
 
 The local states are `queued`, `running`, `completed`, `blocked`, `interrupted`, `failed`, `needs_review` and `cancelled`. Only the current running owner may finish a claim. A successful proposal becomes `completed`; this describes proposal generation, not a verified repository fix. Invalid or uncertain results retain their usage and review artifacts for inspection.
 
-Confirmed pre-inference budget, provider or configuration problems can become `blocked` or `interrupted`. Users may explicitly requeue those states after correcting the problem. Failed, completed and review-required tasks do not replay on worker restarts or duplicate enqueue. Running work has no automatic lease expiry: explicit recovery changes it to `needs_review`, because a crashed worker may already have sent a billable request.
+Failed, completed and review-required tasks do not replay on worker restarts or duplicate enqueue. A crashed worker may already have sent a billable request. Explicit recovery moves ordinary running jobs to `needs_review`. The [supervisor](RECOVERY.md) holds a separate local SQLite writer lock and recovers only its own abandoned claims. It checkpoints weekly waits and explicit HTTP 429 refusals before releasing a blocked claim. Each of the two permitted provider retries needs a distinct reservation.
 
 Dry runs inspect the selected batch and estimate aggregate admission without claiming tasks or calling a model. Normal workers dispatch one task by default, with an explicit maximum for batches. Watch mode also bounds waiting/dispatch time and polling; it cannot bound an already running provider request. `doctor` checks local configuration, reads Ollama's installed-model list when selected, and checks API-key/rate setup offline for OpenAI.
 
 Readable output is the default interface for people; `--json` is the explicit machine interface. Errors should identify the affected task and a useful next action. Result summaries expose report and proposed-diff paths. `configure` changes requested settings without overwriting other policy; initialization refuses to replace an existing configuration. Neither interface may imply that suggested validation commands have run.
 
 ## Repository selection and consent
+
+The [fleet pilot](FLEET.md) partitions an inventory by rendezvous hashing. A numbered worker owns each repository until the plan changes. Each PC stores immutable, hash-verified source blobs in `source.sqlite3`. Transactional counters track payload bytes and entry count. Eviction removes least recently used entries in batches. The 64 MiB payload ceiling excludes SQLite overhead and task artifacts.
+
+One operator owns `gate.sqlite3`. Review and validation records bind to the project, task, base, head and SHA-256 patch digest. A reservation transaction checks enrollment and subtracts both recorded slots and operator-reported outside submissions from a daily project allowance of at most ten. Duplicate candidates, heads and digests remain blocked across days. Copies of the database would admit conflicting reservations. The operator verifies consent, log authenticity and submission counts. A separate publisher enforces the approved revision at submission time.
+
+The [intervention monitor](ALERTS.md) checkpoints its GitHub scan and saves local alert history. Each worker's exception inbox stays on that machine. A future network service would need authenticated aggregation.
 
 The local repository registry is `oss-sweep-repos.json` beside the selected configuration path, or the global `--repos-file` override. It stores normalized GitHub repository names in named groups, separate from credentials, model policy and worker databases. `repos add` accepts names, HTTPS repository URLs and GitHub SSH clone addresses. Imports accept line-based text, JSON arrays, discovery output and another registry, merging repositories into the chosen group. Mutations are bounded and atomic; selection deduplicates memberships across groups.
 
