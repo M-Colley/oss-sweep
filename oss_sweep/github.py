@@ -77,7 +77,13 @@ def _integer(value, name, minimum=0, maximum=2**63 - 1):
     return value
 
 
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;:]*m")
+
+
 def _issue_text(value, name, maximum, *, multiline=False):
+    if isinstance(value, str) and multiline:
+        # Pasted console logs can contain Select Graphic Rendition styling.
+        value = _ANSI_SGR.sub("", value)
     if not isinstance(value, str) or any(ord(char) < 32 and (not multiline or char not in "\n\r\t") or ord(char) == 127 for char in value):
         raise GitHubError(f"Malformed {name} text")
     try:
