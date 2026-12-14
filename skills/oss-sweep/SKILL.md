@@ -40,7 +40,7 @@ Before a PR or maintainer handoff, use a separate reviewer when available within
 
 ## Pull requests and upstream work
 
-When the task includes contributions, PR review or publication, read [references/pull-requests.md](references/pull-requests.md). It covers labels, upstream sequencing, test maintenance, independent review, domain expertise and a concise PR description.
+When the task includes contributions, PR review or publication, read [references/pull-requests.md](references/pull-requests.md). It covers labels, upstream sequencing, test maintenance, independent review, domain expertise, a concise PR description, and follow-up on revisions, merge conflicts, failing checks and review comments.
 
 An instruction to create a PR authorizes that scoped publication; do not ask for the same permission again. Without publication authority, finish the local change/proposal and PR draft. Follow the requested PR state and repository policy; keep blocked work visibly dependent or draft. Creating labels, merging, releasing and bulk closing issues require their own scope.
 
