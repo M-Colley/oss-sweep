@@ -2,7 +2,7 @@
 
 import re
 
-from .github import GitHubAccessError, GitHubError, _integer, _issue_date, _issue_text, validate_repo
+from .github import GitHubAccessError, GitHubError, _has_next_link, _integer, _issue_date, _issue_text, validate_repo
 
 
 _PAGE_SIZE = 50
@@ -14,15 +14,6 @@ _SOURCES = (
     ("reviews", "pulls/{number}/reviews", "pullrequestreview-"),
     ("inline", "pulls/{number}/comments", "discussion_r"),
 )
-
-
-def _has_next(link):
-    if not link:
-        return False
-    relations = re.findall(r'<[^>]+>\s*;\s*rel="([a-z]+)"', link)
-    if not relations:
-        raise GitHubError("Malformed GitHub pagination header")
-    return "next" in relations
 
 
 def _normalize_feedback(item, source, url, anchor):
@@ -63,7 +54,7 @@ def _read_feedback(fetch, repository, pr, source, endpoint, anchor, max_pages):
             data, link = fetch(path, {"per_page": _PAGE_SIZE, "page": page})
             if not isinstance(data, list) or len(data) > _PAGE_SIZE:
                 raise GitHubError("Malformed or oversized GitHub feedback page")
-            more = _has_next(link)
+            more = _has_next_link(link)
             batch = [_normalize_feedback(item, source, pr["url"], anchor) for item in data
                      if not (source == "reviews" and isinstance(item, dict) and item.get("state") == "PENDING")]
             identities = {item["id"] for item in batch}
@@ -202,7 +193,7 @@ def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pag
         raise GitHubError("Malformed GitHub pull request search counts")
     if not isinstance(matches, list) or len(matches) > limit:
         raise GitHubError("Malformed or oversized GitHub pull request search page")
-    more = _has_next(link) or total > (page - 1) * limit + len(matches)
+    more = _has_next_link(link) or total > (page - 1) * limit + len(matches)
     next_page = page + 1 if more and page * limit < _SEARCH_CAP else None
     search.update(total_matches=total, incomplete_results=incomplete, next_page=next_page,
                   complete=page == 1 and not incomplete and not more and total == len(matches))

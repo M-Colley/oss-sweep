@@ -58,8 +58,12 @@ def _pointer(skill_dir):
                 result[key] = value
             return result
         value = json.loads(raw, object_pairs_hook=pairs)
-        if not isinstance(value, dict) or "project_root" not in value or set(value) - {"project_root", "workspace"}:
+        if not isinstance(value, dict) or "project_root" not in value or set(value) - {"project_root", "workspace", "managed_launcher"}:
             raise ValueError("Invalid fields")
+        if "managed_launcher" in value:
+            launcher = Path(value["managed_launcher"])
+            if not launcher.is_absolute() or launcher.name != "oss-sweep.py" or launcher.is_symlink() or not launcher.is_file():
+                raise ValueError("Invalid managed launcher")
         for key in ("project_root", "workspace"):
             item = value.get(key)
             if item is None and (key == "project_root" or value["project_root"] is not None):
@@ -136,14 +140,16 @@ def main(argv=None):
         script = Path(__file__).resolve()
         override = options.workspace is not None and (options.project_root is not None or os.environ.get("OSS_SWEEP_ROOT"))
         pointer = None if override else _pointer(script.parent.parent)
-        root = _locate_root(options.project_root, pointer, script)
+        managed = pointer.get("managed_launcher") if pointer and not options.project_root and not os.environ.get("OSS_SWEEP_ROOT") else None
+        root = None if managed else _locate_root(options.project_root, pointer, script)
         value = options.workspace if options.workspace is not None else (pointer.get("workspace") if pointer else None)
         if value is None and root is None:
             raise SetupError("Installed-package mode needs a shared workspace. Pass --workspace PATH or reinstall the skill to save that choice.")
         workspace = Path(value).expanduser().resolve() if value is not None else root
         if not workspace.is_dir():
             raise SetupError("The workspace must already be a directory. Create it or pass --workspace PATH.")
-        command = ([sys.executable, "-I", "-m", "oss_sweep"] if root is None else
+        command = ([sys.executable, "-I", managed] if managed else
+                   [sys.executable, "-I", "-m", "oss_sweep"] if root is None else
                    [sys.executable, "-I", "-c", _BOOTSTRAP, str(root)])
         return subprocess.run([*command, *forwarded], cwd=workspace, check=False).returncode
     except SetupError as error:

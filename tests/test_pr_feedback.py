@@ -112,6 +112,26 @@ class PullRequestFeedbackTests(unittest.TestCase):
         self.assertIn("HTTP 404", sources["reviews"]["error"])
         self.assertTrue(sources["inline"]["complete"])
 
+    def test_malformed_pagination_marks_only_the_affected_source_incomplete(self):
+        invalid = '<https://api.github.com/repositories/1/items?page=1>; rel="prev", <unterminated; rel="next"'
+        client = client_for({
+            ("/search/issues", 1): ({"total_count": 1, "incomplete_results": False,
+                                     "items": [search_result()]}, None),
+            (f"{BASE}/issues/4/comments", 1): ([feedback_item(10)], NEXT),
+            (f"{BASE}/issues/4/comments", 2): ([feedback_item(11)], invalid),
+            (f"{BASE}/pulls/4/reviews", 1): ([], None),
+            (f"{BASE}/pulls/4/comments", 1): ([], None),
+        })
+        result = read_pull_request_feedback(client, REPO, "contributor")
+        self.assertFalse(result["complete"])
+        sources = result["pull_requests"][0]["feedback"]
+        self.assertFalse(sources["conversation"]["complete"])
+        self.assertEqual(sources["conversation"]["next_page"], 2)
+        self.assertEqual([item["id"] for item in sources["conversation"]["items"]], [10])
+        self.assertIn("Malformed GitHub pagination", sources["conversation"]["error"])
+        self.assertTrue(sources["reviews"]["complete"])
+        self.assertTrue(sources["inline"]["complete"])
+
     def test_access_error_preserves_read_pages_and_stops_later_sources(self):
         for code, headers in ((429, {}), (403, {"Retry-After": "60"}),
                               (403, {"X-RateLimit-Remaining": "0"}),

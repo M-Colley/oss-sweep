@@ -150,7 +150,10 @@ def _validate_issue(issue, repository, *, allow_trimming=False):
 def _validate_metadata(task: dict) -> None:
     if set(task) - _TASK_FIELDS:
         raise ValueError("Task contains unsupported fields")
-    if "repository_url" in task and task["repository_url"] != f"https://github.com/{task['repository']}":
+    repo = task["repository"]
+    github_url = f"https://github.com/{repo}"
+    url = task.get("repository_url", github_url)
+    if url not in (github_url, f"https://gitlab.com/{repo}", f"https://codeberg.org/{repo}"):
         raise ValueError("Task repository URL does not match its repository")
     if "license" in task and task["license"] is not None and not _plain_text(task["license"], 128):
         raise ValueError("Invalid task license metadata")
@@ -159,7 +162,9 @@ def _validate_metadata(task: dict) -> None:
     if "validation_status" in task and task["validation_status"] != "not_run":
         raise ValueError("Task validation status must be not_run")
     if "issue" in task:
-        _validate_issue(task["issue"], task["repository"])
+        if url != github_url:
+            raise ValueError("Issue context is supported only for GitHub repositories")
+        _validate_issue(task["issue"], repo)
     if "created_at" in task:
         value = task["created_at"]
         if not _plain_text(value, 64):
@@ -468,7 +473,7 @@ def build_prompt(task: dict, max_context_bytes: int = 1000000) -> str:
             "test execution or benchmark results. Return JSON with summary (string), unified_diff "
             "(string, standard git-style diff with a/ and b/ paths), validation_commands (array of "
             "suggested command strings), risks (array of strings). Commands will not be executed." + issue_instruction + "\n\nTASK_JSON:\n" +
-            json.dumps(task, ensure_ascii=True, sort_keys=True, indent=2))
+            json.dumps(task, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
     if len(prompt.encode("utf-8")) > max_context_bytes * 6 + 65536:
         raise ValueError("Serialized prompt exceeds the bounded context allowance")
     return prompt

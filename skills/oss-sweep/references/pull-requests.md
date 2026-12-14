@@ -17,7 +17,7 @@ Use this reference when a maintenance task includes issue triage, patch review o
 2. Read each relevant issue and linked discussion, then check its current status against the current default branch.
 3. Search open PRs, recently merged changes and upstream dependencies for an existing fix. Inspect their actual diffs and checks before starting parallel work.
 4. Establish a concrete failure or performance problem: trigger, affected versions, observed behavior and expected public behavior. Record missing reproduction evidence explicitly.
-5. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem.
+5. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem. Group fixes to the same function or file into one PR, because parallel PRs that edit the same arguments and changelog entries conflict with each other.
 6. Classify remaining work as actionable, dependent/blocked, already addressed or needing human/domain input. An issue count is not a target for bulk closing or a reason to flood a project with PRs.
 
 Recheck the target branch and relevant pending work before publication. A fix can become obsolete when a dependency, replacement model or related PR lands. Explain the new evidence; close or withdraw public work only when authorized.
@@ -52,6 +52,8 @@ Do not mirror the implementation with brittle call-order assertions, duplicate s
 
 Run the relevant existing checks. Record the exact commands, environment and results. A proposed test, unexecuted command, successful text-diff check or plausible benchmark is not execution evidence.
 
+Treat a change that turns an error into a returned result as a regression until an independent reference confirms the result. Compare reported numbers with the owning package's own functions, such as `predict()`, or with published values. When the correct result is unknown, prefer an informative error or a documentation fix.
+
 ## Independent review before maintainer escalation
 
 Give a separate reviewer the problem, base/head revisions, patch and actual validation evidence. Prefer a different model when available within the authorized budget. If only self-review, the same agent or another run of the same model was available, state that limitation; do not claim independent cross-model review.
@@ -62,11 +64,27 @@ The reviewer should check:
 - Public behavior, compatibility, dependency assumptions and omitted cases.
 - Whether tests exercise the problem and remain understandable to maintainers.
 - Whether reported checks actually ran against the submitted head.
+- Whether reported numbers match an independent reference, such as the owning package's estimates or predictions.
+- Whether each closing keyword matches what the PR resolves.
 - Whether an upstream or pending change makes the patch unnecessary.
 
 The author and reviewer should first resolve disagreements using a reproducer, failing/passing tests, code references, logs or authoritative project documentation. The author fixes the issue or provides a concrete rebuttal, and the reviewer verifies it. Do not turn two agreeing agents into a correctness guarantee.
 
 Escalate unresolved tradeoffs with a short statement of the competing claims, supporting evidence and decision needed. Stop at the budget boundary and record unfinished review. Do not auto-approve a collection of reasonable-looking PRs; humans retain the project's merge and release decisions.
+
+## Revisions, conflicts and follow-up
+
+Use this section after publication, when a revision, merge conflict, failing check or review comment needs action.
+
+- Push worker revisions to a separate review branch. After review, fast-forward the PR branch only when the current PR head and the current base are both ancestors of the reviewed commit. This preserves commits that maintainers pushed to the PR branch.
+- Treat a merge-conflict resolution as a new patch. Parse or build every file the resolution touched and rerun the affected tests before pushing. Maintainers can merge a refreshed head before its CI finishes.
+- Update the PR body after each revision so that versions, function names and described behavior match the new head.
+- Repositories that require a version bump or changelog entry in every PR produce a conflict in every open PR after each merge. Keep fewer PRs open there and refresh them in merge order.
+- Classify each failing check against the current base branch before changing code. A lint job that checks whole touched files can flag lines the PR did not add. A test that fails only in the full suite can depend on state that another test file leaks; run that file alone on the base and patched revisions. Keep pre-existing failures out of the patch and record their evidence.
+- Regenerate platform-specific snapshots on a matching platform. Copy a regenerated snapshot to another platform variant only when both variants were byte-identical on the base revision, and let CI confirm it.
+- List authored PRs through the GraphQL `viewer.pullRequests` connection, which the OSS Sweep monitor uses, or read known PR URLs directly. The search index can omit existing PRs.
+- Parallel agent sessions can share one GitHub account. Before opening a PR, list the repository's open PRs from that account. Before replying, check the thread for an existing reply from the same account.
+- Answer each unanswered maintainer comment once, after pushing the requested change, and cite the commit. Skip replies to bare approvals and automated overviews. Verify automated review suggestions before applying them.
 
 ## Simulation, physics and model changes
 
@@ -89,6 +107,10 @@ Review: reviewer/tool provenance, what was checked and remaining limitations.
 Human decisions: unresolved assumptions, blocked validation or approval items.
 ```
 
+Write `Closes #N` only when the PR resolves every request in the issue thread. Otherwise write `Part of #N` and state what remains. A regression test can close an issue that already works on the default branch when the test checks the reported values, labels or messages and fails if the problem returns. When an issue needs changes in two repositories, put `Closes` in one PR only, write `Part of` in the other, and say in both bodies that the issue is fixed when both merge.
+
 Use plain technical prose, with no promotional claims about agents or inflated certainty. Follow the project's disclosure policy factually and briefly. Reviewer provenance should describe the review that actually happened, including whether a different model was available; do not expose private conversation details.
 
 Publish an authorized PR after a concrete patch and appropriate checks are available, or its validation limitations are clearly stated. Follow the user's requested PR state and repository convention; use draft/dependent status for blocked work. Include enough evidence for focused human review. Before handoff, confirm that the diff, description, dependency status and reported validation match the latest submitted head.
+
+Query CI once after each push and report pending runs without polling loops, timers or background watchers. Before attributing a failure to the patch, compare the failing job with the latest base-branch run and with unrelated open PRs. Link the open PR that fixes a base-branch failure.

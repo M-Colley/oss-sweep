@@ -181,6 +181,19 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
         self.assertEqual(groups["groups"]["search"], ["owner/found"])
         self.assertEqual(groups["groups"]["default"], ["owner/found"])
 
+    def test_starred_discovery_saves_to_the_existing_repository_registry(self):
+        self.github.starred = Mock(return_value={"starred_by": "M-Colley", "returned": 1,
+                                                "repositories": [{"repository": "owner/starred"}]})
+
+        code, grouped = self.invoke("discover", "--starred-by", "M-Colley", "--limit", "25", "--group", "stars")
+
+        self.assertEqual(code, 0, grouped)
+        self.assertEqual(grouped["saved_count"], 1)
+        self.github.starred.assert_called_once_with("M-Colley", 25, start_page=1, start_offset=0)
+        self.github.discover.assert_not_called()
+        _, groups = self.invoke("repos", "list")
+        self.assertEqual(groups["groups"]["stars"], ["owner/starred"])
+
     def test_batch_prepare_combines_groups_exclusions_and_explicit_url_without_mutating_selection(self):
         self.add("owner/a", "owner/b", group="core")
         self.add("owner/b", "owner/c", group="other")
