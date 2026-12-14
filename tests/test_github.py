@@ -4,7 +4,12 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
-from oss_sweep.github import GitHubClient, GitHubError, _NoRedirect
+from oss_sweep.github import (
+    GitHubClient,
+    GitHubError,
+    GitHubRateLimitError,
+    _NoRedirect,
+)
 
 
 def repository(name, **overrides):
@@ -119,10 +124,36 @@ class GitHubTests(unittest.TestCase):
         client._opener = Mock()
         headers = {"Retry-After": "30", "X-RateLimit-Reset": "1234567890"}
         client._opener.open.side_effect = HTTPError("https://api.github.com", 429, "ignored", headers, None)
-        with self.assertRaises(GitHubError) as caught:
+        with self.assertRaises(GitHubRateLimitError) as caught:
             client.get("/search/repositories")
         self.assertIn("retry after 30 seconds", str(caught.exception))
         self.assertIn("1234567890", str(caught.exception))
+
+    def test_http_403_is_rate_limited_only_with_backoff_evidence(self):
+        client = GitHubClient()
+        client._opener = Mock()
+        cases = (
+            ({"X-RateLimit-Remaining": "0"}, GitHubRateLimitError),
+            ({"Retry-After": "60"}, GitHubRateLimitError),
+            ({"X-RateLimit-Remaining": "12"}, GitHubError),
+        )
+        for headers, expected in cases:
+            headers = {"X-RateLimit-Reset": "1234567890", **headers}
+            client._opener.open.side_effect = HTTPError("https://api.github.com", 403, "ignored", headers, None)
+            with self.subTest(headers=headers), self.assertRaises(GitHubError) as caught:
+                client.get("/repos/owner/example")
+            self.assertIs(type(caught.exception), expected)
+
+    def test_graphql_rate_limit_error_can_arrive_in_http_200(self):
+        client = GitHubClient()
+        client._opener = Mock()
+        response = FakeResponse(b'{"errors":[{"type":"RATE_LIMITED"}]}')
+        response.headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1234567890"}
+        client._opener.open.return_value = response
+        with patch.dict("os.environ", {"GITHUB_TOKEN": "test-token"}), self.assertRaises(GitHubRateLimitError) as caught:
+            client.linked_work_pull_requests("owner/example", 1)
+        self.assertIn("1234567890", str(caught.exception))
+        self.assertEqual(client._opener.open.call_count, 1)
 
     def test_transport_rejects_invalid_json_and_oversized_payloads(self):
         from oss_sweep import github

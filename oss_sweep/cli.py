@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .budget import BudgetLedger
 from .config import DEFAULT_CONFIG, load_config, update_config
-from .github import GitHubClient, GitHubError
+from .github import GitHubClient, GitHubError, GitHubRateLimitError
 from . import providers
 from .proposals import check_diff, parse_proposal
 from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, task_id, validate_task
@@ -467,9 +467,11 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     scans, events, skipped, failures, merged_prs = [], [], [], [], []
     slots, deferred = args.max_tasks, 0
     last_attempt = None
+    rate_limited = False
     order_args = ["--newest-first"] if args.newest_first else []
     issue_fields = ("number", "url", "title", "state", "labels", "updated_at")
     for repository in repositories:
+        current_issue = None
         try:
             scope = IssueCatalog.scope(repository, args.state, labels, newest_first=args.newest_first)
             checkpoint = catalog.checkpoint(scope) if catalog else None
@@ -527,6 +529,9 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 {key: record[key] for key in issue_fields} for record in records
             ]
             scans.append(scan)
+            if scan.get("rate_limited"):
+                rate_limited = True
+                break
             if not (prepare_tasks or screen_links):
                 continue
             source = IssueSource(client, repository) if prepare_tasks else None
@@ -534,6 +539,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 records.sort(key=lambda issue: issue["number"], reverse=args.newest_first)
             for record in records:
                 number = record["number"]
+                current_issue = number
                 previous = catalog.prepared(repository, number) if prepare_tasks and catalog else None
                 previous_failure = catalog.failure(repository, number) if prepare_tasks and catalog else None
                 if previous_failure and not args.refresh:
@@ -562,6 +568,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                                                 "reason": "Current issue no longer matches the requested state/labels"})
                                 continue
                         linked_pr, merged_pr = client.linked_work_pull_requests(repository, number)
+                    except GitHubRateLimitError:
+                        raise
                     except (GitHubError, ValueError) as error:
                         failures.append({"repository": repository, "issue": number, "error": str(error)})
                         continue
@@ -613,10 +621,19 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                             event["queue"] = _queue(state).enqueue(task)
                             catalog.mark_enqueued(repository, number, task["id"])
                     events.append(event)
+                except GitHubRateLimitError:
+                    raise
                 except (ValueError, OSError, GitHubError, sqlite3.Error) as error:
                     failures.append({"repository": repository, "issue": number, "error": str(error)})
                     if catalog and not args.dry_run:
                         catalog.record_failure(repository, number, error)
+        except GitHubRateLimitError as error:
+            failure = {"repository": repository, "error": str(error)}
+            if current_issue is not None:
+                failure["issue"] = current_issue
+            failures.append(failure)
+            rate_limited = True
+            break
         except (ValueError, OSError, GitHubError, sqlite3.Error) as error:
             failures.append({"repository": repository, "error": str(error)})
     command_prefix = ["--config", str(args.config.resolve()), "--state-dir", str(state)]
@@ -634,7 +651,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             next_arguments += ["--label", label]
         for number in args.issue:
             next_arguments += ["--issue", str(number)]
-    if args.dry_run:
+    if args.dry_run or rate_limited:
         next_arguments = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit), "--state", args.state,
                                            "--max-tasks", str(args.max_tasks), "--comments", str(args.comments), *order_args]
         for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_linked_prs"):
@@ -654,7 +671,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         if args.after_issue:
             next_arguments += ["--after-issue", args.after_issue]
     preparation_resume = None
-    if deferred and last_attempt and args.skip_linked_prs and not args.dry_run:
+    if deferred and last_attempt and args.skip_linked_prs and not (args.dry_run or rate_limited):
         resume_args = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit),
                                         "--state", args.state, "--from-cache", "--after-issue", last_attempt,
                                         "--max-tasks", str(args.max_tasks), "--comments", str(args.comments),
@@ -678,6 +695,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
               "next_command": _command_text(next_arguments)}
     if screen_links:
         result["link_screened"] = True
+    if rate_limited:
+        result["rate_limited"] = True
     if preparation_resume:
         resume_key = "link_screen_resume_command" if screen_links else "preparation_resume_command"
         result[resume_key] = preparation_resume

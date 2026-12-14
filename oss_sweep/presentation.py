@@ -385,6 +385,8 @@ def render(data: dict) -> str:
     elif status in ("issues_scanned", "issues_prepared"):
         lines = ["GitHub issue inventory" + (" and task preparation" if status == "issues_prepared" else "") + ". Zero model calls."]
         lines.append(f"Issues read: {_number(data.get('issues_seen', 0))}; task(s) in this batch: {len(data.get('tasks', []))}.")
+        if data.get("rate_limited"):
+            lines.append("The scan stopped at GitHub's rate limit. Retry when the limit resets.")
         if data.get("deferred_issues"):
             screening = data.get("link_screened")
             if screening:

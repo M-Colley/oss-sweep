@@ -20,6 +20,17 @@ class GitHubError(RuntimeError):
     pass
 
 
+class GitHubRateLimitError(GitHubError):
+    """GitHub has asked this client to stop making requests."""
+
+
+def _retry_hint(headers):
+    retry = headers.get("Retry-After")
+    reset = headers.get("X-RateLimit-Reset")
+    hint = f"; retry after {retry} seconds" if retry and retry.isdigit() else ""
+    return hint + (f"; rate reset Unix time {reset}" if reset and reset.isdigit() else "")
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -357,12 +368,16 @@ class GitHubClient:
         try:
             with self._opener.open(Request(url, data=request_data, headers=headers), timeout=30) as response:
                 data = response.read(MAX_RESPONSE_BYTES + 1)
+                response_headers = getattr(response, "headers", None) or {}
         except HTTPError as error:
-            retry = (error.headers or {}).get("Retry-After")
-            reset = (error.headers or {}).get("X-RateLimit-Reset")
-            suffix = (f"; retry after {retry} seconds" if retry and retry.isdigit() else "")
-            suffix += (f"; rate reset Unix time {reset}" if reset and reset.isdigit() else "")
-            raise GitHubError(f"GitHub returned HTTP {error.code}{suffix}; no retry was made") from None
+            response_headers = error.headers or {}
+            message = f"GitHub returned HTTP {error.code}{_retry_hint(response_headers)}; no retry was made"
+            if error.code == 429 or (
+                error.code == 403
+                and (response_headers.get("Retry-After") or response_headers.get("X-RateLimit-Remaining") == "0")
+            ):
+                raise GitHubRateLimitError(message) from None
+            raise GitHubError(message) from None
         except (URLError, OSError, TimeoutError, HTTPException):
             raise GitHubError("GitHub request failed; no retry was made") from None
         if len(data) > MAX_RESPONSE_BYTES:
@@ -380,6 +395,14 @@ class GitHubClient:
                 raise GitHubError("GitHub response exceeded the JSON nesting limit")
             children = value.values() if isinstance(value, dict) else value if isinstance(value, list) else ()
             pending.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+        errors = result.get("errors") if payload is not None and isinstance(result, dict) else None
+        if isinstance(errors, list) and errors and (
+            response_headers.get("X-RateLimit-Remaining") == "0"
+            or response_headers.get("Retry-After")
+            or any(isinstance(error, dict) and error.get("type") == "RATE_LIMITED" for error in errors)
+        ):
+            hint = _retry_hint(response_headers)
+            raise GitHubRateLimitError(f"GitHub GraphQL rate limit reached{hint}; no retry was made")
         return result
 
     def get(self, path: str, params: dict | None = None) -> dict:
@@ -443,6 +466,7 @@ class GitHubClient:
         self._active_public_repo(repo)
         result, seen, scanned, pages = [], set(), 0, 0
         page, offset, complete, failure = start_page, start_offset, False, None
+        rate_limited = False
         while pages < max_pages:
             params = {"state": state, "sort": "created", "direction": "desc" if newest_first else "asc",
                       "per_page": ISSUE_PAGE_SIZE, "page": page}
@@ -454,6 +478,12 @@ class GitHubClient:
                     raise GitHubError("Malformed or oversized issue response page")
                 if offset > len(items):
                     raise GitHubError("Issue cursor is outside the returned page")
+            except GitHubRateLimitError as error:
+                if not pages:
+                    raise
+                failure = _enumeration_error(error)
+                rate_limited = True
+                break
             except GitHubError as error:
                 failure = _enumeration_error(error)
                 if not pages:
@@ -502,6 +532,8 @@ class GitHubClient:
                     "complete": complete, "coverage": coverage}
         if failure:
             response["error"] = failure
+        if rate_limited:
+            response["rate_limited"] = True
         return response
 
     def issue(self, repo: str, number: int) -> dict:

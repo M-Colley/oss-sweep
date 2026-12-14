@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from oss_sweep import cli, providers
-from oss_sweep.github import GitHubClient, GitHubError
+from oss_sweep.github import GitHubClient, GitHubError, GitHubRateLimitError
 from oss_sweep.issues import IssueCatalog
 from oss_sweep.queue import TaskQueue
 from oss_sweep.tasks import validate_task
@@ -45,7 +45,7 @@ class FixtureGitHub(GitHubClient):
             return []
         self.pages.append(params["page"])
         if params["page"] == self.fail_page:
-            raise GitHubError("GitHub returned HTTP 429; no retry was made")
+            raise GitHubRateLimitError("GitHub returned HTTP 429; no retry was made")
         items = [item for item in self.items if params["state"] == "all" or item["state"] == params["state"]]
         if params.get("labels"):
             labels = set(params["labels"].casefold().split(","))
@@ -282,9 +282,12 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.github = FixtureGitHub(205)
         with patch.object(cli, "GitHubClient", return_value=self.github):
             self.github.fail_page = 2
-            code, partial = self.invoke("issues", REPOSITORY, "--all")
+            code, partial = self.invoke("issues", REPOSITORY, "owner/later", "--all")
             self.assertEqual(code, 2, partial)
             self.assertEqual(partial["issues_seen"], 100)
+            self.assertTrue(partial["rate_limited"])
+            self.assertEqual(len(partial["failures"]), 1)
+            self.assertNotIn("--from-cache", partial["next_command"])
             self.assertIn("--resume", partial["repositories"][0]["resume_command"])
             self.github.fail_page = None
             code, remainder = self.invoke("issues", REPOSITORY, "--all", "--resume")
@@ -293,6 +296,45 @@ class IssueCLIIntegrationTests(unittest.TestCase):
             catalog = IssueCatalog(self.state / "issues.sqlite3")
             self.assertEqual(len(list(catalog.records(REPOSITORY, "open", []))), 205)
             self.assertTrue(remainder["repositories"][0]["complete"])
+
+    def test_rate_limit_before_first_page_retries_live_scan_after_reset(self):
+        self.github.fail_page = 1
+        code, report = self.invoke("issues", REPOSITORY, "owner/later", "--limit", "2", "--newest-first")
+        self.assertEqual(code, 2, report)
+        self.assertTrue(report["rate_limited"])
+        self.assertEqual(self.github.pages, [1])
+        self.assertEqual(report["repositories"], [])
+        self.assertIn("owner/later", report["next_command"])
+        self.assertIn("--limit", report["next_command"])
+        self.assertIn("--newest-first", report["next_command"])
+        self.assertNotIn("--from-cache", report["next_command"])
+
+    def test_rate_limit_during_cached_link_checks_leaves_failed_issue_eligible(self):
+        self.invoke("issues", REPOSITORY, "--all")
+        options = ("issues", REPOSITORY, "--from-cache", "--skip-linked-prs", "--after-issue", f"{REPOSITORY}#1")
+        error = GitHubRateLimitError("GitHub GraphQL rate limit reached; no retry was made")
+        with patch.object(self.github, "linked_work_pull_requests", side_effect=error) as lookup:
+            code, report = self.invoke(*options)
+        self.assertEqual(code, 2, report)
+        self.assertTrue(report["rate_limited"])
+        lookup.assert_called_once_with(REPOSITORY, 2)
+        self.assertEqual(report["failures"][0]["issue"], 2)
+        self.assertIn(f"{REPOSITORY}#1", report["next_command"])
+        self.assertNotIn(f"{REPOSITORY}#2", report["next_command"])
+
+    def test_rate_limited_task_can_be_prepared_without_refresh(self):
+        options = ("issues", REPOSITORY, "--issue", "1", "--prepare")
+        error = GitHubRateLimitError("GitHub returned HTTP 429; no retry was made")
+        with patch.object(self.github, "snapshot", side_effect=error):
+            code, report = self.invoke(*options)
+        self.assertEqual(code, 2, report)
+        self.assertTrue(report["rate_limited"])
+        self.assertEqual(report["tasks"], [])
+        catalog = IssueCatalog(self.state / "issues.sqlite3")
+        self.assertIsNone(catalog.failure(REPOSITORY, 1))
+        code, prepared = self.invoke(*options)
+        self.assertEqual(code, 0, prepared)
+        self.assertEqual(prepared["tasks"][0]["issue"], 1)
 
     def test_newest_scan_resumes_its_own_checkpoint(self):
         with patch.object(cli, "GitHubClient", return_value=FixtureGitHub(205)):
