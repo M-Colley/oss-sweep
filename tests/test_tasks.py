@@ -20,9 +20,10 @@ class SnapshotClient:
             for path, value in files.items()
         ] + list(extra_entries), "truncated": False}
         self.downloads = []
+        self.metadata = {}
 
     def snapshot(self, repo):
-        return {"license": {"spdx_id": "MIT"}}, "a" * 40, self.tree
+        return {"license": {"spdx_id": "MIT"}, **self.metadata}, "a" * 40, self.tree
 
     def blob(self, repo, sha, max_bytes):
         self.downloads.append((repo, sha, max_bytes))
@@ -49,6 +50,27 @@ class TaskTests(unittest.TestCase):
         client.content[next(iter(client.content))] = "value = 'tampered'\n"
         with self.assertRaises(GitHubError):
             self.prepare(client)
+
+    def test_hints_report_github_settings_that_restrict_pull_requests(self):
+        client = SnapshotClient({"src/example.py": "value = 1\n"})
+        default = self.prepare(client)["hints"]
+        cases = (({"pull_request_creation_policy": "collaborators_only"}, "collaborators_only"),
+                 ({"has_pull_requests": False, "pull_request_creation_policy": "all"}, "has_pull_requests: false"),
+                 ({"has_pull_requests": False, "pull_request_creation_policy": "collaborators_only"},
+                  "has_pull_requests: false"),
+                 ({"pull_request_creation_policy": "maintainers_only"}, "unrecognized pull_request_creation_policy"))
+        for metadata, field in cases:
+            with self.subTest(metadata=metadata):
+                client.metadata = metadata
+                task = self.prepare(client)
+                validate_task(task)
+                self.assertIn(field, task["hints"][0])
+                self.assertEqual(task["hints"][1:], default)
+        for metadata in ({}, {"has_pull_requests": True, "pull_request_creation_policy": "all"},
+                         {"pull_request_creation_policy": ["collaborators_only"]}):
+            with self.subTest(metadata=metadata):
+                client.metadata = metadata
+                self.assertEqual(self.prepare(client)["hints"], default)
 
     def test_explicit_files_take_precedence_and_auto_selection_stays_bounded(self):
         client = SnapshotClient({"README.md": "readme\n", "pyproject.toml": "[project]\n",

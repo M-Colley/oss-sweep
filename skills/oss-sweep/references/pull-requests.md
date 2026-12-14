@@ -10,17 +10,21 @@ Use this reference when a maintenance task includes issue triage, patch review o
 - Creating labels, merging and releasing are separate actions requiring their own authority. Agent review does not replace required human approval or give merge authority.
 - Standard user-authorized contributions can proceed without enrollment in a shared maintenance campaign, subject to repository policy.
 - Keep private communications, credentials and unpublished discussions out of public artifacts. Ground public rationale in repository evidence.
+- Keep suspected security vulnerabilities out of public issues, PRs and comments. Draft a private report for the user. Send it through the project's security policy or GitHub private vulnerability reporting only with the user's authorization. The security policy can come from the owner's `.github` repository.
 
 ## Triage before changing code
 
 1. Review feedback on the contributor's previous pull requests with `python LAUNCHER --json pr-feedback OWNER/REPO --author LOGIN`. Follow `search.next_page` with the same limit and open shortened or unread discussions. Carry applicable maintainer requests into the work.
-2. Read each relevant issue and linked discussion, then check its current status against the current default branch.
-3. Search open PRs, recently merged changes and upstream dependencies for an existing fix. Inspect their actual diffs and checks before starting parallel work.
-4. Establish a concrete failure or performance problem: trigger, affected versions, observed behavior and expected public behavior. Record missing reproduction evidence explicitly.
-5. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem. Group fixes to the same function or file into one PR, because parallel PRs that edit the same arguments and changelog entries conflict with each other.
-6. Classify remaining work as actionable, dependent/blocked, already addressed or needing human/domain input. An issue count is not a target for bulk closing or a reason to flood a project with PRs.
+2. Read the contribution policy of the repository and of its owner. GitHub applies the default community health files of the owner's public `.github` repository, such as CONTRIBUTING and SECURITY, to repositories without their own. An organization's profile is `profile/README.md` in that repository and can state further rules. Record rules that gate outside work, such as assignment before a PR, labels that open an issue to outside contributors, bots that enforce those labels and AI-use rules on who writes PR descriptions.
+3. Read `has_pull_requests` and `pull_request_creation_policy` from `GET /repos/{owner}/{repo}`. A `false` value for `has_pull_requests` blocks every pull request. A `collaborators_only` policy limits pull requests to accounts with write access. Confirm that the same request with the publishing account's token returns `permissions.push` as `true`. OSS Sweep copies both settings into a task hint at preparation time. Recheck them before publication.
+4. Read each relevant issue and linked discussion, then check its current status against the current default branch.
+5. Search open PRs, recently merged changes, issue comments and upstream dependencies for an existing fix. Inspect their actual diffs and checks before starting parallel work.
+6. Establish a concrete failure or performance problem: trigger, affected versions, observed behavior and expected public behavior. Record missing reproduction evidence explicitly.
+7. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem. Group fixes to the same function or file into one PR, because parallel PRs that edit the same arguments and changelog entries conflict with each other.
+8. Classify remaining work as actionable, dependent/blocked, already addressed or needing human/domain input. An issue count is not a target for bulk closing or a reason to flood a project with PRs.
+9. When the policy requires assignment, request it on the issue only with publication authority and after the steps above. Wait for the maintainer's answer before opening a PR.
 
-Recheck the target branch and relevant pending work before publication. A fix can become obsolete when a dependency, replacement model or related PR lands. Explain the new evidence; close or withdraw public work only when authorized.
+Recheck the target branch and relevant pending work before publication. A fix can become obsolete when a dependency, replacement model or related PR lands. Read the issue's new comments immediately before each comment or PR. A fix posted in a comment counts as existing work. Explain the new evidence; close or withdraw public work only when authorized.
 
 ## Labels, architectural ownership and dependencies
 
@@ -46,7 +50,7 @@ For dependency-related fixes:
 
 Implement the smallest justified fix. Avoid unrelated refactoring, new dependencies, generic frameworks and cleanup that increases review load without addressing the problem.
 
-Prefer one meaningful regression through a public behavior or supported interface. Where practical, show that it fails on the pinned baseline and passes with the patch. Reuse existing fixtures and extend an existing test when that is clearer than adding another harness.
+Prefer one meaningful regression through a public behavior or supported interface. Where practical, show that it fails on the pinned baseline and passes with the patch. When comparing failing tests between the two revisions, include errors and failed subtests. A `unittest` test whose subtest fails still shows as `PASSED` in pytest 9.2. Match summary lines that start with `SUBFAIL`, which covers pytest's `SUBFAILED` and the older pytest-subtests plugin's `SUBFAIL`. Reuse existing fixtures and extend an existing test when that is clearer than adding another harness.
 
 Do not mirror the implementation with brittle call-order assertions, duplicate snapshots or tests that merely repeat constants from the changed code. Add test cases for distinct behavior, not for volume. Low-impact documentation or configuration edits need appropriate checks rather than invented regression suites.
 
@@ -109,7 +113,7 @@ Human decisions: unresolved assumptions, blocked validation or approval items.
 
 Write `Closes #N` only when the PR resolves every request in the issue thread. Otherwise write `Part of #N` and state what remains. A regression test can close an issue that already works on the default branch when the test checks the reported values, labels or messages and fails if the problem returns. When an issue needs changes in two repositories, put `Closes` in one PR only, write `Part of` in the other, and say in both bodies that the issue is fixed when both merge.
 
-Use plain technical prose, with no promotional claims about agents or inflated certainty. Follow the project's disclosure policy factually and briefly. Reviewer provenance should describe the review that actually happened, including whether a different model was available; do not expose private conversation details.
+Use plain technical prose, with no promotional claims about agents or inflated certainty. Follow the project's disclosure policy factually and briefly. When the policy requires the developer to write the PR description, leave the description to the user. Give the user the verified facts: problem, change, commands, results and links. Reviewer provenance should describe the review that actually happened, including whether a different model was available; do not expose private conversation details.
 
 Publish an authorized PR after a concrete patch and appropriate checks are available, or its validation limitations are clearly stated. Follow the user's requested PR state and repository convention; use draft/dependent status for blocked work. Include enough evidence for focused human review. Before handoff, confirm that the diff, description, dependency status and reported validation match the latest submitted head.
 
