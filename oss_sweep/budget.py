@@ -16,6 +16,10 @@ from uuid import uuid4
 class BudgetExceeded(ValueError):
     """A new request would exceed at least one configured weekly cap."""
 
+    def __init__(self, message, *, retry_at=None):
+        super().__init__(message)
+        self.retry_at = retry_at
+
 
 class DuplicateJob(ValueError):
     """This ledger has already reserved this job key, including in a prior week."""
@@ -162,7 +166,15 @@ class BudgetLedger:
             exceeded = [k for k in self.caps if
                         snapshot["used"][k] + snapshot["reserved"][k] + requested[k] > self.caps[k]]
             if exceeded:
-                raise BudgetExceeded("Weekly budget exceeded: " + ", ".join(exceeded))
+                # Outstanding reservations carry over. A reset alone cannot
+                # admit an oversized request or release an unresolved charge.
+                fits_next_week = all(
+                    snapshot["reserved"][k] + requested[k] <= self.caps[k] for k in self.caps
+                )
+                raise BudgetExceeded(
+                    "Weekly budget exceeded: " + ", ".join(exceeded),
+                    retry_at=snapshot["period_end"] if fits_next_week else None,
+                )
             reservation_id = uuid4().hex
             conn.execute(
                 "INSERT INTO reservations (id, job_key, period_start, reserved_tokens, "
