@@ -67,6 +67,20 @@ The author and reviewer should first resolve disagreements using a reproducer, f
 
 Escalate unresolved tradeoffs with a short statement of the competing claims, supporting evidence and decision needed. Stop at the budget boundary and record unfinished review. Do not auto-approve a collection of reasonable-looking PRs; humans retain the project's merge and release decisions.
 
+## Revisions, conflicts and follow-up
+
+Use this section after publication, when a revision, merge conflict, failing check or review comment needs action.
+
+- Push worker revisions to a separate review branch. After review, fast-forward the PR branch only when the current PR head and the current base are both ancestors of the reviewed commit. This preserves commits that maintainers pushed to the PR branch.
+- Treat a merge-conflict resolution as a new patch. Parse or build every file the resolution touched and rerun the affected tests before pushing. Maintainers can merge a refreshed head before its CI finishes.
+- Update the PR body after each revision so that versions, function names and described behavior match the new head.
+- Repositories that require a version bump or changelog entry in every PR produce a conflict in every open PR after each merge. Keep fewer PRs open there and refresh them in merge order.
+- Classify each failing check against the current base branch before changing code. A lint job that checks whole touched files can flag lines the PR did not add. A test that fails only in the full suite can depend on state that another test file leaks; run that file alone on the base and patched revisions. Keep pre-existing failures out of the patch and record their evidence.
+- Regenerate platform-specific snapshots on a matching platform. Copy a regenerated snapshot to another platform variant only when both variants were byte-identical on the base revision, and let CI confirm it.
+- List authored PRs through the GraphQL `viewer.pullRequests` connection, which the OSS Sweep monitor uses, or read known PR URLs directly. The search index can omit existing PRs.
+- Parallel agent sessions can share one GitHub account. Before opening a PR, list the repository's open PRs from that account. Before replying, check the thread for an existing reply from the same account.
+- Answer each unanswered maintainer comment once, after pushing the requested change, and cite the commit. Skip replies to bare approvals and automated overviews. Verify automated review suggestions before applying them.
+
 ## Simulation, physics and model changes
 
 Distinguish software correctness from scientific plausibility. Changes to physical models, constitutive assumptions, contact behavior, calibration or simulated anatomy need relevant domain expertise as well as code review.
