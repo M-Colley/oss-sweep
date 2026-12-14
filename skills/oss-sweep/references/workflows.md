@@ -13,7 +13,7 @@ For another installation, check the launcher's `--help`. If the CLI is unavailab
 
 ## Choose and prepare work
 
-Use explicit repositories or saved groups. Names, GitHub HTTPS URLs and SSH clone addresses work. A bounded GitHub search can save candidates with `discover --query QUERY --group NAME`; imports accept a text list, JSON list, saved discovery or repository registry. Do not interpret a saved list as publication authority.
+Use explicit repositories or saved groups. Names, GitHub HTTPS URLs and SSH clone addresses work. A bounded GitHub search can save candidates with `discover --query QUERY --group NAME`. Use `discover --starred-by USER --group NAME` to save candidates from a user's public stars. Check the output for result or page limits. Imports accept a text list, JSON list, saved discovery or repository registry. Follow licenses and contribution policies, review feedback on the account's previous PRs before choosing issues, and apply any maintainer opt-outs to the selection.
 
 For a concrete issue:
 

@@ -13,6 +13,8 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 ISSUE_PAGE_SIZE = 100
 MAX_ISSUE_PAGES = 100
+REPOSITORY_PAGE_SIZE = 100
+MAX_STARRED_PAGES = 20
 
 
 class GitHubError(RuntimeError):
@@ -41,6 +43,32 @@ def _flags(metadata):
     if any(type(metadata.get(name, False)) is not bool for name in names):
         raise GitHubError("Malformed repository visibility flags")
     return {name: metadata.get(name, False) for name in names}
+
+
+def _repository_candidate(repo):
+    if not isinstance(repo, dict):
+        raise GitHubError("Malformed repository listing entry")
+    if any(_flags(repo).values()):
+        return None
+    try:
+        name = validate_repo(repo.get("full_name"))
+    except ValueError:
+        raise GitHubError("Malformed repository name in listing") from None
+    url, stars, license_data = repo.get("html_url"), repo.get("stargazers_count", 0), repo.get("license")
+    if not isinstance(url, str) or url.lower() != f"https://github.com/{name}".lower():
+        raise GitHubError("Malformed repository URL in listing")
+    if type(stars) is not int or stars < 0:
+        raise GitHubError("Malformed repository star count")
+    if license_data is not None and not isinstance(license_data, dict):
+        raise GitHubError("Malformed repository license metadata")
+    license_id = (license_data or {}).get("spdx_id")
+    if license_id is not None and not isinstance(license_id, str):
+        raise GitHubError("Malformed repository license identifier")
+    if any(repo.get(key) is not None and not isinstance(repo[key], str)
+           for key in ("description", "language", "pushed_at")):
+        raise GitHubError("Malformed repository descriptive metadata")
+    return {"repository": name, "url": url, "description": repo.get("description"), "stars": stars,
+            "language": repo.get("language"), "pushed_at": repo.get("pushed_at"), "license": license_id}
 
 
 def _integer(value, name, minimum=0, maximum=2**63 - 1):
@@ -358,34 +386,11 @@ class GitHubClient:
                 raise GitHubError("Malformed search results")
             scanned += len(items)
             for repo in items:
-                if not isinstance(repo, dict):
-                    raise GitHubError("Malformed repository search entry")
-                if any(_flags(repo).values()):
+                candidate = _repository_candidate(repo)
+                if candidate is None or candidate["repository"].casefold() in seen:
                     continue
-                try:
-                    name = validate_repo(repo.get("full_name"))
-                except ValueError:
-                    raise GitHubError("Malformed repository name in search results") from None
-                url, stars, license_data = repo.get("html_url"), repo.get("stargazers_count", 0), repo.get("license")
-                if not isinstance(url, str) or url.lower() != f"https://github.com/{name}".lower():
-                    raise GitHubError("Malformed repository URL in search results")
-                if type(stars) is not int or stars < 0:
-                    raise GitHubError("Malformed repository star count")
-                if license_data is not None and not isinstance(license_data, dict):
-                    raise GitHubError("Malformed repository license metadata")
-                license_id = (license_data or {}).get("spdx_id")
-                if license_id is not None and not isinstance(license_id, str):
-                    raise GitHubError("Malformed repository license identifier")
-                if any(repo.get(key) is not None and not isinstance(repo[key], str)
-                       for key in ("description", "language", "pushed_at")):
-                    raise GitHubError("Malformed repository descriptive metadata")
-                if name.casefold() in seen:
-                    continue
-                seen.add(name.casefold())
-                repos.append({"repository": name, "url": url,
-                              "description": repo.get("description"), "stars": repo.get("stargazers_count", 0),
-                              "language": repo.get("language"), "pushed_at": repo.get("pushed_at"),
-                              "license": license_id})
+                seen.add(candidate["repository"].casefold())
+                repos.append(candidate)
                 if len(repos) == limit:
                     break
             if len(items) < 100 or page == 10:
@@ -395,6 +400,52 @@ class GitHubClient:
                 "returned": len(repos), "search_cap": 1000, "repositories": repos,
                 "search_requests": requests, "scanned_results": scanned,
                 "coverage": "A bounded search, not a complete GitHub inventory. Results are sorted by update time."}
+
+    def starred(self, login: str, limit=30, *, start_page=1, start_offset=0) -> dict:
+        """List a user's active public non-forks, newest stars first."""
+        if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login):
+            raise ValueError("Starred repositories require a GitHub username")
+        _integer(limit, "Starred repository limit", 1, 1000)
+        _integer(start_page, "Starting starred repository page", 1, 1000000)
+        _integer(start_offset, "Starting starred repository offset", 0, REPOSITORY_PAGE_SIZE - 1)
+        repositories = {}
+        scanned = 0
+        next_cursor = None
+        for page in range(start_page, start_page + MAX_STARRED_PAGES):
+            items = self.get_list(f"/users/{login}/starred", {
+                "sort": "created", "direction": "desc", "per_page": REPOSITORY_PAGE_SIZE, "page": page,
+            })
+            if len(items) > REPOSITORY_PAGE_SIZE:
+                raise GitHubError("Oversized starred repositories page")
+            offset = start_offset if page == start_page else 0
+            for index, repo in enumerate(items[offset:], start=offset):
+                scanned += 1
+                if not isinstance(repo, dict) or any(type(repo.get(flag)) is not bool
+                                                     for flag in ("private", "archived", "fork")):
+                    raise GitHubError("Malformed starred repository visibility flags")
+                candidate = _repository_candidate(repo)
+                if candidate is not None:
+                    repositories.setdefault(candidate["repository"].casefold(), candidate)
+                if len(repositories) == limit:
+                    if index + 1 < len(items):
+                        next_cursor = {"page": page, "offset": index + 1}
+                    elif len(items) == REPOSITORY_PAGE_SIZE:
+                        next_cursor = {"page": page + 1, "offset": 0}
+                    break
+            if len(items) < REPOSITORY_PAGE_SIZE or len(repositories) == limit:
+                break
+        else:
+            next_cursor = {"page": page + 1, "offset": 0}
+        results = list(repositories.values())
+        coverage = ("Visible public stars in reverse chronological order. Private, archived, disabled and forked "
+                    "entries are excluded.")
+        if start_page == 1 and start_offset == 0 and scanned == 0:
+            coverage += " GitHub also returns an empty list for a hidden profile."
+        if next_cursor:
+            coverage += " Stopped at the result limit." if len(results) == limit else " Stopped at the page limit."
+        return {"starred_by": login, "returned": len(results), "repositories": results,
+                "pages_requested": page - start_page + 1, "scanned_results": scanned,
+                "complete": next_cursor is None, "next_cursor": next_cursor, "coverage": coverage}
 
     def snapshot(self, repo: str) -> tuple[dict, str, dict]:
         validate_repo(repo)
