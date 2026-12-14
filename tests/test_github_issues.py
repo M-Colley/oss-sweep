@@ -130,6 +130,35 @@ class GitHubIssuesTests(unittest.TestCase):
             self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["after"], "next-page")
 
+    def test_checked_related_issue_template_marks_open_work(self):
+        client = GitHubClient()
+        anchor = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
+        checked = '<input type="checkbox" class="task-list-item-checkbox" checked="">'
+        item = f'<ul class="contains-task-list"><li class="task-list-item">{checked} Related to {anchor}</li></ul>'
+        template = f'<h2>Related Issue</h2>{item}'
+        ignored = [
+            cross_reference(item, 10),
+            cross_reference(template.replace(' checked=""', ''), 11),
+            cross_reference(template.replace('Related to ', 'Not related to '), 12),
+            cross_reference(f'<blockquote>{template}</blockquote>', 13),
+            cross_reference(f'<h2>Related Issue</h2><h2>Notes</h2>{item}', 14),
+            cross_reference(template.replace('/7"', '/70"'), 15),
+            cross_reference(template, 16, state="MERGED", merged_at=STAMP),
+            cross_reference(template.replace("</li>", ", which this PR does not address.</li>"), 17),
+            cross_reference(template.replace("</li>", f" and {anchor}</li>"), 18),
+            cross_reference(
+                f"<h2>Related Issue</h2><ul><li>{checked} Checklist note<p>Related to {anchor}</p></li></ul>", 20
+            ),
+            cross_reference(template.replace(checked, "[x]"), 21),
+            cross_reference(template.replace("#7</a>", "an issue this PR does not address</a>"), 22),
+        ]
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(timeline=ignored)):
+            self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7), (None, None))
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(
+                timeline=[*ignored, cross_reference(template)])):
+            self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7),
+                             (f"https://github.com/{REPOSITORY}/pull/19", None))
+
     def test_issue_description_checks_a_reporters_open_pr(self):
         client = GitHubClient()
         body = f"<p>{pull_reference(12)} compares the centroid channels and returns the expected result.</p>"

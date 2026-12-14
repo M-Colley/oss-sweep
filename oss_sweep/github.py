@@ -140,11 +140,61 @@ class _IssueWorkLink(_BodyLinks):
     _claim_with_colon = re.compile(_action + r"(?:\s*:\s*|\s+)" + _suffix, re.IGNORECASE)
     _title_action = re.compile(r"^" + _action + r"\b", re.IGNORECASE)
 
-    def __init__(self, issue_url, *, allow_colon=False):
+    _headings = {"h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def __init__(self, issue_url, *, allow_colon=False, allow_related_checklist=False):
         super().__init__()
         self.issue_url = issue_url.casefold()
+        self.issue_label = "#" + issue_url.rsplit("/", 1)[1]
         self.claim = self._claim_with_colon if allow_colon else self._claim
+        self.allow_related_checklist = allow_related_checklist
+        self.related_section = False
+        self.related_stage = None
+        self.related_text = ""
         self.found = False
+
+    def handle_starttag(self, tag, attrs):
+        if self.allow_related_checklist and not self.quoted:
+            if tag in self._headings:
+                self.related_section = False
+                self.related_stage = None
+            elif tag == "li" and self.related_section:
+                self.related_stage = "checkbox"
+                self.related_text = ""
+            elif tag in self._boundary or tag in self._quoted:
+                self.related_stage = None
+            elif tag == "input" and self.related_stage is not None:
+                fields = dict(attrs)
+                if (self.related_stage == "checkbox" and not self.related_text.strip()
+                        and fields.get("type") == "checkbox" and "checked" in fields
+                        and "task-list-item-checkbox" in (fields.get("class") or "").split()):
+                    self.related_stage = "prefix"
+                    self.related_text = ""
+                else:
+                    self.related_stage = None
+        super().handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag):
+        if self.allow_related_checklist and not self.quoted:
+            if tag in self._headings:
+                heading = " ".join(self.prefix.casefold().split())
+                self.related_section = heading in {"related issue", "related issues"}
+            elif tag == "a" and self.related_stage == "link":
+                self.related_stage = "suffix" if self.related_text.strip() == self.issue_label else None
+                self.related_text = ""
+            elif tag == "li":
+                if self.related_stage == "suffix" and not self.related_text.strip(" \t\r\n."):
+                    self.found = True
+                self.related_stage = None
+        super().handle_endtag(tag)
+
+    def handle_data(self, data):
+        if self.related_stage is not None:
+            if len(self.related_text) + len(data) > 200:
+                self.related_stage = None
+            else:
+                self.related_text += data
+        super().handle_data(data)
 
     @classmethod
     def title_claims_issue(cls, title, issue_number):
@@ -156,9 +206,14 @@ class _IssueWorkLink(_BodyLinks):
                 and cls._negation.search(summary) is None)
 
     def visit_link(self, attrs):
-        href = attrs.get("href") or ""
+        matches_issue = (attrs.get("href") or "").casefold() == self.issue_url
+        if self.related_stage is not None:
+            prefix = " ".join(self.related_text.casefold().split())
+            related_link = self.related_stage == "prefix" and prefix == "related to" and matches_issue
+            self.related_stage = "link" if related_link else None
+            self.related_text = ""
         claim = self.claim.search(self.prefix)
-        if href.casefold() == self.issue_url and claim and not self._negation.search(self.prefix[:claim.start()]):
+        if matches_issue and claim and not self._negation.search(self.prefix[:claim.start()]):
             self.found = True
 
 
@@ -773,7 +828,7 @@ class GitHubClient:
             url = _public_pull_request_url(pr)
             if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
                 raise ValueError
-            work_link = _IssueWorkLink(issue_url, allow_colon=is_merged)
+            work_link = _IssueWorkLink(issue_url, allow_colon=is_merged, allow_related_checklist=not is_merged)
             work_link.feed(pr["bodyHTML"])
             work_link.close()
             issue_number = issue_url.rsplit("/", 1)[1]
