@@ -8,7 +8,7 @@ import stat
 import tempfile
 import tomllib
 
-from .repositories import normalize_repository_exclusion
+from .repositories import normalize_repository, normalize_repository_exclusion
 
 DEFAULT_CONFIG = '''# Local policy; keep credentials in environment variables.
 # Weekly accounting resets Monday 00:00 UTC, independently of provider resets.
@@ -45,6 +45,30 @@ exclude = []
 '''
 
 
+def issue_exclusions(config):
+    """Validate and return the configured repository and issue-number pairs."""
+    issues = config.get("issues", {})
+    if not isinstance(issues, dict):
+        raise ValueError("Configuration needs [issues] to be a table")
+    values = issues.get("exclude", [])
+    message = "issues.exclude must be an array of OWNER/REPO#NUMBER references"
+    if not isinstance(values, list):
+        raise ValueError(message)
+    result = set()
+    for value in values:
+        if not isinstance(value, str):
+            raise ValueError(message)
+        repository, separator, number = value.strip().rpartition("#")
+        if not separator or not re.fullmatch(r"[1-9][0-9]{0,18}", number):
+            raise ValueError(message)
+        try:
+            repository = normalize_repository(repository)
+        except ValueError:
+            raise ValueError(message) from None
+        result.add((repository, int(number)))
+    return result
+
+
 def load_config(path: Path) -> dict:
     with path.open("rb") as handle:
         config = tomllib.load(handle)
@@ -63,6 +87,7 @@ def _validate_loaded(config: dict) -> dict:
         raise ValueError("repositories.exclude must be an array of repository references or OWNER/* patterns")
     for value in excludes:
         normalize_repository_exclusion(value)
+    issue_exclusions(config)
     limits = config["limits"]
     for key, maximum in (("max_files", 100), ("max_file_bytes", 100000),
                          ("max_context_bytes", 1000000), ("max_output_tokens", 32768)):
