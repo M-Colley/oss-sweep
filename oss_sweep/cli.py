@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .budget import BudgetLedger
 from .config import DEFAULT_CONFIG, load_config, update_config
-from .github import GitHubClient, GitHubError
+from .github import GitHubClient, GitHubError, validate_base_branch
 from . import providers
 from .proposals import check_diff, parse_proposal
 from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, task_id, validate_task
@@ -169,6 +169,8 @@ def _save_result(state, task, text, route, usage, error=None, result_sink=None):
               "proposal": proposal, "diff_check": checked,
               "tests": "not_run", "builds": "not_run", "benchmarks": "not_run",
               "commands_executed": False, "publication": "local_only"}
+    if "base_branch" in task:
+        report["base_branch"] = task["base_branch"]
     if "issue" in task:
         report["issue"] = {key: task["issue"][key] for key in ("number", "url", "title", "updated_at")}
     for key in ("provider", "model", "attempt", "reservation_id", "reserved_tokens", "reserved_microusd", "overrun"):
@@ -409,7 +411,8 @@ def _prepare_campaign(args, config, state, *, using_default_limits=False):
     events, failures = [], []
     for repository in repositories:
         try:
-            task = prepare_task(client, repository, args.kind, args.objective, args.target, args.file, config["limits"])
+            task = prepare_task(client, repository, args.kind, args.objective, args.target, args.file, config["limits"],
+                                base_branch=args.base_branch)
             path = _write_json(args.out or state / "tasks" / f"{task['id']}.json", task)
             event = {"status": "task_prepared", "task_id": task["id"], "task": str(path),
                      "repository": task["repository"], "base_sha": task["base_sha"],
@@ -417,6 +420,8 @@ def _prepare_campaign(args, config, state, *, using_default_limits=False):
                      "files": [file["path"] for file in task["files"]], "hints": task["hints"],
                      "tree_truncated": task["tree_truncated"], "omitted_count": len(task["omitted"]),
                      "tests": "not_run", "commands_executed": False, "using_default_limits": using_default_limits}
+            if "base_branch" in task:
+                event["base_branch"] = task["base_branch"]
             if args.enqueue:
                 event["queue"] = _queue(state).enqueue(task)
                 event["next_command"] = "python -m oss_sweep worker --dry-run"
@@ -451,6 +456,12 @@ def _reported_assignees(record, *, cached):
     return {"logins": logins, "total": total, "source": "cache" if cached else "github"}
 
 
+def _branch_conflict(repository, number, saved, requested):
+    return {"repository": repository, "issue": number, "base_branch": saved,
+            "requested_base_branch": requested,
+            "reason": "Saved task targets a different base branch; use --refresh to prepare it again"}
+
+
 def _issue_campaign(args, config, state, *, using_default_limits=False):
     from .issues import IssueCatalog, IssueSource, check_issue_scope, prepare_issue_task
     if not 1 <= args.limit <= 10000 or not 1 <= args.max_tasks <= 1000 or not 0 <= args.comments <= 5:
@@ -467,6 +478,11 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         raise ValueError("Use --refresh with --prepare or --enqueue")
     prepare_tasks = args.prepare or args.enqueue
     screen_assignments = args.skip_assigned and not prepare_tasks
+    if args.base_branch is not None:
+        if not prepare_tasks:
+            raise ValueError("Use --base-branch with --prepare or --enqueue")
+        validate_base_branch(args.base_branch)
+    branch_args = ["--base-branch", args.base_branch] if args.base_branch is not None else []
     labels = list(dict.fromkeys(label.strip() for value in args.label for label in value.split(",")))
     if len(labels) > 30 or any(not label or len(label) > 100 or any(ord(char) < 32 for char in label) for label in labels):
         raise ValueError("Use at most 30 nonempty label names of up to 100 characters")
@@ -486,7 +502,9 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     assignment_limit = min(args.max_tasks * 5, 1000) if check_assignments else 0
     assignment_checks, assignment_deferred = 0, {}
     work_args = ["--enqueue" if args.enqueue else "--prepare"] if prepare_tasks else []
-    work_args += ["--skip-assigned", "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
+    if args.skip_assigned:
+        work_args.append("--skip-assigned")
+    work_args += [*branch_args, "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
     if args.refresh:
         work_args += ["--refresh"]
     for path in args.file:
@@ -534,7 +552,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                                    "--state", args.state, "--all", "--resume", "--max-pages", str(args.max_pages)]
                     for label in labels:
                         resume_args += ["--label", label]
-                    if args.skip_assigned:
+                    if args.skip_assigned or branch_args:
                         resume_args += work_args
                     scan["resume_command"] = _command_text(resume_args)
             issue_fields = ("number", "url", "title", "state", "labels", "updated_at")
@@ -546,15 +564,19 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             scans.append(scan)
             if not (prepare_tasks or screen_assignments):
                 continue
-            source = IssueSource(client, repository) if prepare_tasks else None
+            source = IssueSource(client, repository, base_branch=args.base_branch) if prepare_tasks else None
             for record in records:
                 number = record["number"]
                 previous = catalog.prepared(repository, number) if prepare_tasks and catalog else None
-                previous_failure = catalog.failure(repository, number) if prepare_tasks and catalog else None
-                if previous_failure and not args.refresh:
+                previous_failure = (catalog.failure(repository, number, base_branch=args.base_branch)
+                                    if prepare_tasks and catalog and previous is None and not args.refresh else None)
+                if previous_failure:
                     skipped.append({"repository": repository, "issue": number,
                                     "reason": "Preparation failed earlier; use --refresh --issue " + str(number) + " to retry",
                                     "previous_error": previous_failure})
+                    continue
+                if previous and not args.refresh and previous.get("base_branch") != args.base_branch:
+                    skipped.append(_branch_conflict(repository, number, previous.get("base_branch"), args.base_branch))
                     continue
                 if previous and not args.refresh and (not args.enqueue or previous["enqueued"]):
                     skipped.append({"repository": repository, "issue": number, "task_id": previous["task_id"],
@@ -604,19 +626,25 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     else:
                         task = prepare_issue_task(source, record, config["limits"], requested_files=args.file,
                                                   comments_limit=args.comments)
-                    check_issue_scope(task, repository, number)
+                    check_issue_scope(task, repository, number, base_branch=args.base_branch)
                     event = {"repository": repository, "issue": number, "issue_url": record["url"],
                              "assignees": assignees,
                              "task_id": task["id"], "base_sha": task["base_sha"], "reused": reused,
                              "files": [file["path"] for file in task["files"]], "tests": "not_run",
                              "comments_complete": task["issue"]["comments_complete"],
                              "body_truncated": task["issue"]["body_truncated"]}
+                    if "base_branch" in task:
+                        event["base_branch"] = task["base_branch"]
                     if not args.dry_run:
                         path = _write_json(state / "tasks" / f"{task['id']}.json", task)
-                        mapping = catalog.register(repository, number, task["id"], refresh=args.refresh)
+                        mapping = catalog.register(repository, number, task["id"], refresh=args.refresh,
+                                                   base_branch=args.base_branch)
+                        if mapping.get("base_branch") != args.base_branch:
+                            skipped.append(_branch_conflict(repository, number, mapping.get("base_branch"), args.base_branch))
+                            continue
                         if mapping["task_id"] != task["id"]:
                             task = _read_task(state / "tasks" / f"{mapping['task_id']}.json", config["limits"])
-                            check_issue_scope(task, repository, number)
+                            check_issue_scope(task, repository, number, base_branch=args.base_branch)
                             event.update(task_id=task["id"], base_sha=task["base_sha"], reused=True,
                                          files=[file["path"] for file in task["files"]],
                                          comments_complete=task["issue"]["comments_complete"], body_truncated=task["issue"]["body_truncated"])
@@ -629,7 +657,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 except (ValueError, OSError, GitHubError, sqlite3.Error) as error:
                     failures.append({"repository": repository, "issue": number, "error": str(error)})
                     if prepare_tasks and catalog and not args.dry_run and not checking_assignment:
-                        catalog.record_failure(repository, number, error)
+                        catalog.record_failure(repository, number, error, base_branch=args.base_branch)
         except (ValueError, OSError, GitHubError, sqlite3.Error) as error:
             failures.append({"repository": repository, "error": str(error)})
     command_prefix = ["--config", str(args.config.resolve()), "--state-dir", str(state)]
@@ -647,6 +675,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 next_arguments += ["--refresh"]
             for path in args.file:
                 next_arguments += ["--file", path]
+        next_arguments += branch_args
         for label in labels:
             next_arguments += ["--label", label]
         for number in args.issue:
@@ -654,6 +683,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     if args.dry_run:
         next_arguments = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit), "--state", args.state,
                                            "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
+        next_arguments += branch_args
         for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_assigned"):
             if getattr(args, name):
                 next_arguments += ["--" + name.replace("_", "-")]
@@ -736,7 +766,7 @@ def _upgrade_campaign(args, config, state, *, using_default_limits=False):
                 _emit({"status": "reading_dependencies", "repository": repository,
                        "note": "Reading pinned manifests and bounded registry metadata; no model calls."}, sys.stderr)
             task = prepare_dependency_task(client, repository, config["limits"], packages=packages,
-                                           target_python=args.python, objective=objective.strip())
+                                           target_python=args.python, objective=objective.strip(), base_branch=args.base_branch)
             inventory = dependency_inventory(task["files"])
             if packages:
                 inventory["dependencies"] = [item for item in inventory["dependencies"]
@@ -751,6 +781,8 @@ def _upgrade_campaign(args, config, state, *, using_default_limits=False):
             event = {"task_id": task["id"], "repository": task["repository"], "kind": task["kind"],
                      "target": task["target"], "files": [file["path"] for file in task["files"]],
                      "hints": task["hints"], **stats}
+            if "base_branch" in task:
+                event.update(base_branch=task["base_branch"], base_sha=task["base_sha"])
             if not args.dry_run:
                 event["task"] = str(_write_json(args.out or state / "tasks" / f"{task['id']}.json", task))
                 if args.enqueue:
@@ -1051,6 +1083,8 @@ def _parser():
     registry_mode.add_argument("--check-latest", dest="offline", action="store_false", help="Check bounded stable-release metadata (default)")
     upgrade.set_defaults(offline=False)
     upgrade.add_argument("--max-lookups", type=int, default=20, help="Maximum registry requests across this invocation (0 to 100)")
+    for command in (prepare, issues, upgrade):
+        command.add_argument("--base-branch", metavar="BRANCH", help="Pin source from this GitHub branch instead of the default branch")
     export = commands.add_parser("export-task", help="Export a prompt for an external model; usage is untracked")
     export.add_argument("task", type=Path)
     export.add_argument("--out", type=Path)
