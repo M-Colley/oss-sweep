@@ -23,7 +23,7 @@ For a multi-PC pilot, follow the [fleet workflow](references/workflows.md#multi-
 
 ## Investigation and implementation
 
-Establish the affected repository, branch/version, concrete failure or performance problem, and acceptance evidence. Check the target project's contribution instructions and relevant existing/upstream work before creating a competing fix. Distinguish actionable work from blocked, already addressed or expert-dependent work.
+Establish the affected repository, branch/version, concrete failure or performance problem, and acceptance evidence. Check the target project's contribution instructions, the defaults and profile in its owner's `.github` repository, GitHub's pull request settings and relevant existing/upstream work before creating a competing fix. Distinguish actionable work from blocked, already addressed or expert-dependent work. Keep suspected security vulnerabilities out of public artifacts and handle them as [references/pull-requests.md](references/pull-requests.md) describes.
 
 Issue inventories also contain questions and feature requests. Triage their actual intent and current applicability; an issue number is not proof of a bug. Keep blocked or already-covered work visible and return an empty diff with the evidence gap when a supported fix cannot be established.
 
