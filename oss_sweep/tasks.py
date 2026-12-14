@@ -8,13 +8,13 @@ from pathlib import PurePosixPath
 import re
 import tomllib
 
-from .github import GitHubError, validate_repo
+from .github import GitHubError, validate_base_branch, validate_repo
 
 KINDS = ("bugfix", "performance", "python-wheel", "unity-upgrade", "dependency-upgrade")
 MAX_METADATA_BYTES = 16 * 1024
 MAX_HINT_BYTES = 12 * 1024
 MAX_ISSUE_BYTES = 12 * 1024
-_TASK_FIELDS = {"schema_version", "repository", "repository_url", "base_sha", "license", "kind", "target",
+_TASK_FIELDS = {"schema_version", "repository", "repository_url", "base_sha", "base_branch", "license", "kind", "target",
                 "objective", "files", "omitted", "tree_truncated", "validation_status", "hints", "created_at", "id", "issue"}
 _ISSUE_FIELDS = {"number", "url", "title", "body", "state", "labels", "updated_at", "body_truncated",
                  "comments_total", "comments", "comments_complete"}
@@ -150,7 +150,10 @@ def _validate_issue(issue, repository, *, allow_trimming=False):
 def _validate_metadata(task: dict) -> None:
     if set(task) - _TASK_FIELDS:
         raise ValueError("Task contains unsupported fields")
-    if "repository_url" in task and task["repository_url"] != f"https://github.com/{task['repository']}":
+    repo = task["repository"]
+    github_url = f"https://github.com/{repo}"
+    url = task.get("repository_url", github_url)
+    if url not in (github_url, f"https://gitlab.com/{repo}", f"https://codeberg.org/{repo}"):
         raise ValueError("Task repository URL does not match its repository")
     if "license" in task and task["license"] is not None and not _plain_text(task["license"], 128):
         raise ValueError("Invalid task license metadata")
@@ -159,7 +162,9 @@ def _validate_metadata(task: dict) -> None:
     if "validation_status" in task and task["validation_status"] != "not_run":
         raise ValueError("Task validation status must be not_run")
     if "issue" in task:
-        _validate_issue(task["issue"], task["repository"])
+        if url != github_url:
+            raise ValueError("Issue context is supported only for GitHub repositories")
+        _validate_issue(task["issue"], repo)
     if "created_at" in task:
         value = task["created_at"]
         if not _plain_text(value, 64):
@@ -268,7 +273,7 @@ def campaign_hints(files: list[dict], kind: str, target: str) -> list[str]:
 
 
 def prepare_task(client, repo: str, kind: str, objective: str, target: str,
-                 requested_files: list[str], limits: dict) -> dict:
+                 requested_files: list[str], limits: dict, *, base_branch: str | None = None) -> dict:
     validate_repo(repo)
     if kind not in KINDS:
         raise ValueError("Unknown campaign kind")
@@ -282,7 +287,8 @@ def prepare_task(client, repo: str, kind: str, objective: str, target: str,
     portable_path_set(requested_files)
     if len(requested_files) > limits["max_files"]:
         raise ValueError("Explicit files exceed max_files")
-    metadata, commit, tree = client.snapshot(repo)
+    snapshot_options = {"base_branch": validate_base_branch(base_branch)} if base_branch is not None else {}
+    metadata, commit, tree = client.snapshot(repo, **snapshot_options)
     if not isinstance(tree.get("tree"), list):
         raise GitHubError("Malformed repository tree")
     entries = {x["path"]: x for x in tree["tree"]
@@ -338,7 +344,7 @@ def prepare_task(client, repo: str, kind: str, objective: str, target: str,
             "kind": kind, "target": target, "objective": objective.strip(),
             "files": files, "omitted": omitted, "tree_truncated": bool(tree.get("truncated", False)),
             "validation_status": "not_run", "hints": campaign_hints(files, kind, target),
-            "created_at": datetime.now(timezone.utc).isoformat()}
+            "created_at": datetime.now(timezone.utc).isoformat(), **snapshot_options}
     task["id"] = task_id(task)
     validate_task(task, limits["max_context_bytes"])
     return task
@@ -349,6 +355,8 @@ def validate_task(task: dict, max_context_bytes: int = 1000000) -> None:
         raise ValueError("Unsupported task schema")
     validate_repo(task.get("repository", ""))
     _validate_metadata(task)
+    if "base_branch" in task:
+        validate_base_branch(task["base_branch"])
     sha = task.get("base_sha")
     if not isinstance(sha, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", sha):
         raise ValueError("Task needs a pinned commit SHA")
@@ -468,7 +476,7 @@ def build_prompt(task: dict, max_context_bytes: int = 1000000) -> str:
             "test execution or benchmark results. Return JSON with summary (string), unified_diff "
             "(string, standard git-style diff with a/ and b/ paths), validation_commands (array of "
             "suggested command strings), risks (array of strings). Commands will not be executed." + issue_instruction + "\n\nTASK_JSON:\n" +
-            json.dumps(task, ensure_ascii=True, sort_keys=True, indent=2))
+            json.dumps(task, ensure_ascii=True, sort_keys=True, separators=(",", ":")))
     if len(prompt.encode("utf-8")) > max_context_bytes * 6 + 65536:
         raise ValueError("Serialized prompt exceeds the bounded context allowance")
     return prompt

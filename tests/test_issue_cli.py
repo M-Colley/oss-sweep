@@ -1,10 +1,12 @@
 """Issue inventory through proposal review, with SQLite and synthetic GitHub data."""
 
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 import hashlib
 import io
 import json
 from pathlib import Path
+import shlex
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,6 +14,7 @@ from unittest.mock import patch
 from oss_sweep import cli, providers
 from oss_sweep.github import GitHubClient, GitHubError, GitHubRateLimitError
 from oss_sweep.issues import IssueCatalog
+from oss_sweep.presentation import render
 from oss_sweep.queue import TaskQueue
 from oss_sweep.tasks import validate_task
 
@@ -31,6 +34,7 @@ class FixtureGitHub(GitHubClient):
                       "src/average.py": "def mean(values):\n    return sum(values) // len(values)\n"}
         self.base_sha = "a" * 40
         self.pages, self.snapshots, self.blobs = [], 0, 0
+        self.snapshot_branches = []
         self.fail_page = None
 
     def get(self, path, params=None):
@@ -55,8 +59,13 @@ class FixtureGitHub(GitHubClient):
         offset = (params["page"] - 1) * params["per_page"]
         return items[offset:offset + params["per_page"]]
 
-    def snapshot(self, repository):
+    def snapshot(self, repository, *, base_branch=None):
         self.snapshots += 1
+        self.snapshot_branches.append(base_branch)
+        if base_branch == "missing":
+            raise GitHubError("GitHub returned HTTP 404")
+        if base_branch not in (None, "dev"):
+            raise AssertionError(f"Unexpected synthetic base branch: {base_branch}")
         entries = []
         for path, content in self.files.items():
             raw = content.encode()
@@ -242,6 +251,72 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.assertTrue(queued["tasks"][0]["reused"])
         self.assertEqual(self.github.snapshots, snapshots)
 
+    def test_failed_branch_refresh_does_not_block_previously_prepared_work(self):
+        _, default = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare")
+        code, failed = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare",
+                                   "--base-branch", "missing", "--refresh")
+        self.assertEqual(code, 2, failed)
+        self.assertIn("HTTP 404", failed["failures"][0]["error"])
+
+        code, queued = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue")
+        self.assertEqual(code, 0, queued)
+        self.assertEqual(queued["tasks"][0]["task_id"], default["tasks"][0]["task_id"])
+        self.assertTrue(queued["tasks"][0]["reused"])
+
+    def test_preparation_failures_only_block_retries_for_the_same_base_branch(self):
+        code, failed = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare", "--base-branch", "missing")
+        self.assertEqual(code, 2, failed)
+        _, blocked = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare", "--base-branch", "missing")
+        self.assertIn("HTTP 404", blocked["skipped"][0]["previous_error"])
+        code, default = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare")
+        self.assertEqual(code, 0, default)
+        self.assertEqual(len(default["tasks"]), 1)
+
+        code, failed = self.invoke("issues", REPOSITORY, "--issue", "2", "--prepare", "--file", "missing.py")
+        self.assertEqual(code, 2, failed)
+        code, alternate = self.invoke("issues", REPOSITORY, "--issue", "2", "--prepare", "--base-branch", "dev")
+        self.assertEqual(code, 0, alternate)
+        self.assertEqual(alternate["tasks"][0]["base_branch"], "dev")
+
+    def test_explicit_base_branch_requires_refresh_before_reusing_issue_work(self):
+        _, default = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare")
+        original = default["tasks"][0]
+        catalog_path = self.state / "issues.sqlite3"
+        with closing(sqlite3.connect(catalog_path)) as connection, connection:
+            connection.execute("DROP TABLE prepared_branches")
+            connection.execute("DROP TABLE branch_failures")
+        before = catalog_path.read_bytes()
+
+        code, preview = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue",
+                                    "--base-branch", "dev", "--dry-run")
+        self.assertEqual(code, 0, preview)
+        self.assertEqual(preview["tasks"], [])
+        self.assertIn("different base branch", preview["skipped"][0]["reason"])
+        self.assertIn("--base-branch", preview["next_command"])
+        self.assertFalse((self.state / "queue.sqlite3").exists())
+        self.assertEqual(catalog_path.read_bytes(), before)
+
+        code, refreshed = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare",
+                                      "--base-branch", "dev", "--refresh")
+        self.assertEqual(code, 0, refreshed)
+        switched = refreshed["tasks"][0]
+        self.assertEqual(switched["base_branch"], "dev")
+        self.assertEqual(self.github.snapshot_branches, [None, "dev"])
+        self.assertEqual(switched["base_sha"], original["base_sha"])
+        self.assertNotEqual(switched["task_id"], original["task_id"])
+        saved = json.loads(Path(switched["task"]).read_text())
+        self.assertEqual(saved["base_branch"], "dev")
+        validate_task(saved)
+
+        _, legacy = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue")
+        self.assertEqual(legacy["tasks"], [])
+        self.assertIn("different base branch", legacy["skipped"][0]["reason"])
+        snapshots = self.github.snapshots
+        _, queued = self.invoke("issues", REPOSITORY, "--issue", "1", "--enqueue", "--base-branch", "dev")
+        self.assertEqual(queued["tasks"][0]["task_id"], switched["task_id"])
+        self.assertTrue(queued["tasks"][0]["reused"])
+        self.assertEqual(self.github.snapshots, snapshots)
+
     def test_preparation_failures_do_not_starve_later_cached_issues(self):
         self.invoke("issues", REPOSITORY, "--all")
         code, failed = self.invoke("issues", REPOSITORY, "--from-cache", "--prepare", "--max-tasks", "2", "--file", "missing.py")
@@ -379,6 +454,267 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         _, batch = self.invoke("issues", REPOSITORY, "--from-cache", "--prepare", "--max-tasks", "1")
         self.assertEqual(batch["tasks"], [])
         self.assertIn("no longer matches", batch["skipped"][0]["reason"])
+
+    def test_inventory_reports_bounded_assignees_and_unknown_metadata(self):
+        logins = [f"contributor-{number}" for number in range(12)]
+        self.github.items[0]["assignees"] = [{"login": login, "email": "private-field"} for login in logins]
+        self.github.items[1]["assignees"] = []
+        self.github.items[2]["assignees"] = [{"login": "not\na-login"}]
+
+        code, report = self.invoke("issues", REPOSITORY, "--all")
+        self.assertEqual(code, 0, report)
+        issues = report["repositories"][0]["issues"]
+        self.assertEqual(issues[0]["assignees"], {"logins": logins[:10], "total": 12, "source": "github"})
+        self.assertEqual(issues[1]["assignees"], {"logins": [], "total": 0, "source": "github"})
+        self.assertIsNone(issues[2]["assignees"])
+        self.assertNotIn("private-field", json.dumps(report))
+
+        code, summary = self.invoke("issues", REPOSITORY, "--from-cache", human=True)
+        self.assertEqual(code, 0, summary)
+        self.assertIn("12 assignees (cached)", summary)
+        self.assertIn("unassigned (cached)", summary)
+        self.assertIn("assignment unknown", summary)
+
+    def test_cached_preparation_reports_live_assignees_outside_task_payload(self):
+        catalog = IssueCatalog(self.state / "issues.sqlite3")
+        old_record = self.github.issue(REPOSITORY, 1)
+        old_record.pop("assignees", None)
+        catalog.save_page(REPOSITORY, [old_record])
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+
+        code, report = self.invoke("issues", REPOSITORY, "--from-cache", "--prepare")
+        self.assertEqual(code, 0, report)
+        self.assertIsNone(report["repositories"][0]["issues"][0]["assignees"])
+        prepared = report["tasks"][0]
+        self.assertEqual(prepared["assignees"], {"logins": ["current-owner"], "total": 1, "source": "github"})
+        self.assertNotIn("assignees", json.loads(Path(prepared["task"]).read_text())["issue"])
+
+        self.github.items[0]["assignees"] = []
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke("issues", REPOSITORY, "--from-cache", "--enqueue")
+        self.assertEqual(code, 0, report)
+        queued = report["tasks"][0]
+        self.assertTrue(queued["reused"])
+        self.assertEqual(queued["task_id"], prepared["task_id"])
+        self.assertEqual(queued["assignees"], {"logins": ["current-owner"], "total": 1, "source": "cache"})
+        live_issue.assert_not_called()
+
+    def test_skip_assigned_uses_live_scan_without_spending_task_slots(self):
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+        self.github.items[2]["assignees"] = []
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke("issues", REPOSITORY, "--all", "--enqueue",
+                                       "--skip-assigned", "--max-tasks", "1")
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["skip_assigned"])
+        self.assertEqual([item["issue"] for item in report["skipped"]], [1, 2])
+        self.assertEqual(report["skipped"][0]["assignees"]["total"], 1)
+        self.assertIsNone(report["skipped"][1]["assignees"])
+        self.assertEqual([item["issue"] for item in report["tasks"]], [3])
+        self.assertEqual(TaskQueue(self.state / "queue.sqlite3").counts()["queued"], 1)
+        self.assertEqual(self.github.snapshots, 1)
+        live_issue.assert_not_called()
+
+    def test_combined_screening_preserves_both_filters_in_cached_continuation(self):
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+        self.github.items[1]["assignees"] = []
+        self.github.items[2]["assignees"] = []
+        url = f"https://github.com/{REPOSITORY}/pull/19"
+        options = ("issues", REPOSITORY, "--skip-assigned", "--skip-linked-prs", "--max-tasks", "1")
+        with patch.object(self.github, "linked_work_pull_requests",
+                          side_effect=[(url, None), (None, None)]) as lookup:
+            code, first = self.invoke(*options, "--all")
+            self.assertEqual(code, 0, first)
+            self.assertEqual([item["issue"] for item in first["skipped"]], [1, 2])
+            self.assertEqual(first["skipped"][1]["pull_request"], url)
+            self.assertEqual(first["deferred_issues"], 1)
+            resume = first["link_screen_resume_command"]
+            self.assertIn("--skip-assigned", resume)
+            self.assertIn("--skip-linked-prs", resume)
+            self.assertIn(f"{REPOSITORY}#2", resume)
+            code, second = self.invoke(*options, "--from-cache", "--after-issue", f"{REPOSITORY}#2")
+        self.assertEqual(code, 0, second)
+        self.assertEqual([call.args[1] for call in lookup.call_args_list], [2, 3])
+        self.assertEqual([item["number"] for item in second["repositories"][0]["issues"]], [3])
+        self.assertEqual(second["repositories"][0]["issues"][0]["assignees"]["source"], "github")
+        self.assertEqual(second["tasks"], [])
+        self.assertEqual(self.github.snapshots, 0)
+
+    def test_skip_assigned_rechecks_cached_state_and_assignment_before_reuse(self):
+        self.github.items[0]["assignees"] = []
+        self.github.items[1]["assignees"] = [{"login": "previous-owner"}]
+        self.github.items[2]["assignees"] = []
+        _, initial = self.invoke("issues", REPOSITORY, "--all", "--prepare")
+        saved_task = initial["tasks"][1]["task_id"]
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+        self.github.items[1]["assignees"] = []
+        self.github.items[2]["state"] = "closed"
+        snapshots = self.github.snapshots
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke("issues", REPOSITORY, "--from-cache", "--enqueue",
+                                       "--skip-assigned", "--max-tasks", "2")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([call.args[1] for call in live_issue.call_args_list], [1, 2, 3])
+        self.assertEqual([item["issue"] for item in report["skipped"]], [1, 3])
+        task, = report["tasks"]
+        self.assertEqual(task["task_id"], saved_task)
+        self.assertTrue(task["reused"])
+        self.assertEqual(task["assignees"], {"logins": [], "total": 0, "source": "github"})
+        self.assertEqual(TaskQueue(self.state / "queue.sqlite3").counts()["queued"], 1)
+        self.assertEqual(self.github.snapshots, snapshots)
+
+    def test_assignment_lookup_failure_does_not_use_or_poison_prepared_task(self):
+        self.github.items[0]["assignees"] = []
+        _, initial = self.invoke("issues", REPOSITORY, "--issue", "1", "--prepare")
+        task_id = initial["tasks"][0]["task_id"]
+        command = ("issues", REPOSITORY, "--issue", "1", "--from-cache", "--enqueue", "--skip-assigned")
+        with patch.object(self.github, "issue", side_effect=GitHubError("GitHub issue read failed")) as live_issue:
+            with patch.object(cli, "_read_task") as read_task:
+                code, failed = self.invoke(*command)
+            read_task.assert_not_called()
+        self.assertEqual(code, 2, failed)
+        self.assertEqual(failed["tasks"], [])
+        self.assertIn("GitHub issue read failed", failed["failures"][0]["error"])
+        live_issue.assert_called_once_with(REPOSITORY, 1)
+        self.assertFalse((self.state / "queue.sqlite3").exists())
+        catalog = IssueCatalog(self.state / "issues.sqlite3")
+        self.assertIsNone(catalog.failure(REPOSITORY, 1))
+        self.assertEqual(catalog.prepared(REPOSITORY, 1), {"task_id": task_id, "enqueued": False})
+        code, retried = self.invoke(*command)
+        self.assertEqual(code, 0, retried)
+        self.assertTrue(retried["tasks"][0]["reused"])
+        self.assertEqual(retried["tasks"][0]["task_id"], task_id)
+
+    def test_skip_assigned_cached_continuation_after_lookup_budget(self):
+        self.github.items = FixtureGitHub(7).items
+        for item in self.github.items[0:5:2]:
+            item["assignees"] = [{"login": "current-owner"}]
+        self.github.items[5]["assignees"] = []
+        self.github.items[6]["labels"] = [{"name": "feature"}]
+        self.invoke("issues", REPOSITORY, "--all")
+        before = {path: path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, preview = self.invoke("issues", REPOSITORY, "--from-cache", "--label", "bug",
+                                        "--prepare", "--skip-assigned", "--max-tasks", "1",
+                                        "--file", "src/average.py", "--dry-run")
+        self.assertEqual(code, 0, preview)
+        self.assertEqual([call.args[1] for call in live_issue.call_args_list], [1, 2, 3, 4, 5])
+        self.assertEqual(preview["tasks"], [])
+        self.assertEqual(preview["deferred_issues"], 1)
+        self.assertEqual(self.github.snapshots, 0)
+        after = {path: path.read_bytes() for path in self.state.rglob("*") if path.is_file()}
+        self.assertEqual(before, after)
+        checks = preview["assignment_checks"]
+        self.assertEqual(checks["made"], checks["limit"])
+        continuation, = checks["continuations"]
+        self.assertEqual(continuation["issues"], [6])
+        self.assertEqual(preview["next_command"], continuation["command"])
+        summary = render(preview)
+        self.assertIn("Cached assignment checks: 5 of 5", summary)
+        self.assertIn("Deferred by the cached assignment check limit: 1", summary)
+        self.assertIn(continuation["command"], summary)
+        arguments = shlex.split(preview["next_command"])[3:]
+        for pair in (("--label", "bug"), ("--file", "src/average.py"), ("--max-tasks", "1")):
+            index = arguments.index(pair[0])
+            self.assertEqual(arguments[index + 1], pair[1])
+        self.assertIn("--skip-assigned", arguments)
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, resumed = self.invoke(*arguments)
+        self.assertEqual(code, 0, resumed)
+        self.assertEqual([call.args[1] for call in live_issue.call_args_list], [6])
+        self.assertEqual([item["issue"] for item in resumed["tasks"]], [6])
+        self.assertEqual(self.github.snapshots, 1)
+
+    def test_skip_assigned_live_resume_retains_preparation_options(self):
+        self.github.items = FixtureGitHub(101).items
+        self.github.items[-1]["assignees"] = []
+        code, first = self.invoke("issues", REPOSITORY, "--all", "--max-pages", "1", "--label", "bug",
+                                  "--prepare", "--skip-assigned", "--max-tasks", "1", "--comments", "0",
+                                  "--file", "src/average.py")
+        self.assertEqual(code, 0, first)
+        self.assertEqual(first["tasks"], [])
+        resume = shlex.split(first["repositories"][0]["resume_command"])[3:]
+        self.assertIn("--skip-assigned", resume)
+        self.assertIn("--prepare", resume)
+        self.assertEqual(resume[resume.index("--max-tasks") + 1], "1")
+        code, resumed = self.invoke(*resume)
+        self.assertEqual(code, 0, resumed)
+        self.assertEqual([item["issue"] for item in resumed["tasks"]], [101])
+        self.assertEqual(resumed["tasks"][0]["files"][0], "src/average.py")
+
+    def test_explicit_base_branch_survives_live_resume_with_or_without_assignment_screening(self):
+        self.github.items = FixtureGitHub(101).items
+        for item in self.github.items:
+            item["assignees"] = []
+        for screening in (False, True):
+            with self.subTest(screening=screening):
+                self.state = self.root / f"branch-state-{screening}"
+                flags = ["--skip-assigned"] if screening else []
+                code, first = self.invoke(
+                    "issues", REPOSITORY, "--all", "--max-pages", "1", "--max-tasks", "1",
+                    "--prepare", "--base-branch", "dev", *flags,
+                )
+                self.assertEqual(code, 0, first)
+                self.assertEqual(first["tasks"][0]["base_branch"], "dev")
+                resume = shlex.split(first["repositories"][0]["resume_command"])[3:]
+                self.assertEqual("--skip-assigned" in resume, screening)
+                self.assertEqual(resume[resume.index("--base-branch") + 1], "dev")
+                code, resumed = self.invoke(*resume)
+                self.assertEqual(code, 0, resumed)
+                self.assertEqual(
+                    [(item["issue"], item["base_branch"]) for item in resumed["tasks"]],
+                    [(101, "dev")],
+                )
+
+    def test_skip_assigned_filters_live_inventory_without_preparing_work(self):
+        self.github.items = FixtureGitHub(4).items
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+        for item in self.github.items[2:]:
+            item["assignees"] = []
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke("issues", REPOSITORY, "--skip-assigned",
+                                       "--max-tasks", "1", "--dry-run")
+        self.assertEqual(code, 0, report)
+        live_issue.assert_not_called()
+        scan, = report["repositories"]
+        self.assertEqual([issue["number"] for issue in scan["issues"]], [3, 4])
+        self.assertEqual([item["reason"] for item in report["skipped"]],
+                         ["Issue is assigned", "Issue assignment is unknown"])
+        self.assertEqual(report["deferred_issues"], 0)
+        self.assertEqual(report["tasks"], [])
+        self.assertEqual(self.github.snapshots, 0)
+        self.assertFalse(self.state.exists())
+
+    def test_skip_assigned_cached_inventory_rechecks_and_suggests_an_inventory_continuation(self):
+        self.github.items = FixtureGitHub(6).items
+        for item in self.github.items:
+            item["assignees"] = []
+        self.invoke("issues", REPOSITORY, "--all")
+        self.github.items[0]["assignees"] = [{"login": "current-owner"}]
+        self.github.items[1]["state"] = "closed"
+        command = ("issues", REPOSITORY, "--from-cache", "--skip-assigned", "--max-tasks", "1")
+        with patch.object(self.github, "issue", wraps=self.github.issue) as live_issue:
+            code, report = self.invoke(*command, "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual([call.args[1] for call in live_issue.call_args_list], [1, 2, 3, 4, 5])
+        self.assertEqual([issue["number"] for issue in report["repositories"][0]["issues"]], [3, 4, 5])
+        self.assertEqual([item["issue"] for item in report["skipped"]], [1, 2])
+        self.assertEqual(report["deferred_issues"], 1)
+        arguments = shlex.split(report["next_command"])[3:]
+        self.assertIn("--skip-assigned", arguments)
+        self.assertNotIn("--prepare", arguments)
+        self.assertNotIn("--enqueue", arguments)
+        code, resumed = self.invoke(*arguments)
+        self.assertEqual(code, 0, resumed)
+        self.assertEqual([issue["number"] for issue in resumed["repositories"][0]["issues"]], [6])
+        self.assertEqual(self.github.snapshots, 0)
+
+    def test_assignment_inventory_next_command_preserves_the_repository_limit(self):
+        code, report = self.invoke("issues", REPOSITORY, "--skip-assigned", "--repo-limit", "30")
+        self.assertEqual(code, 0, report)
+        arguments = shlex.split(report["next_command"])[3:]
+        self.assertEqual(arguments[arguments.index("--repo-limit") + 1], "30")
+        self.assertNotIn("--prepare", arguments)
 
     def test_new_comments_between_scan_and_preparation_keep_valid_coverage(self):
         self.github.items[0]["comments"] = 1

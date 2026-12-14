@@ -19,6 +19,8 @@ Use `issues` for bounded or resumable GitHub issue inventories and issue-linked 
 
 Use connected GitHub tools or `gh`, when available, for current related PRs, upstream work, full discussions and checks. The CLI does not automatically verify every related PR or upstream blocker. Reuse prepared issue tasks and existing checkouts; choose `--refresh` deliberately rather than regenerating work merely because comments changed.
 
+For a multi-PC pilot, follow the [fleet workflow](references/workflows.md#multi-pc-pilot). Keep one owner per repository and route every reservation through one coordinator. Require a fresh reviewer and Linux and Windows evidence for each pilot candidate. Keep internal messages short by sharing task IDs, exact failures and artifact paths. Write public PRs in complete sentences with observed before and after behavior, validation and limitations.
+
 ## Investigation and implementation
 
 Establish the affected repository, branch/version, concrete failure or performance problem, and acceptance evidence. Check the target project's contribution instructions and relevant existing/upstream work before creating a competing fix. Distinguish actionable work from blocked, already addressed or expert-dependent work.
@@ -38,7 +40,7 @@ Before a PR or maintainer handoff, use a separate reviewer when available within
 
 ## Pull requests and upstream work
 
-When the task includes contributions, PR review or publication, read [references/pull-requests.md](references/pull-requests.md). It covers labels, upstream sequencing, test maintenance, independent review, domain expertise and a concise PR description.
+When the task includes contributions, PR review or publication, read [references/pull-requests.md](references/pull-requests.md). It covers labels, upstream sequencing, test maintenance, independent review, domain expertise, a concise PR description, and follow-up on revisions, merge conflicts, failing checks and review comments.
 
 An instruction to create a PR authorizes that scoped publication; do not ask for the same permission again. Without publication authority, finish the local change/proposal and PR draft. Follow the requested PR state and repository policy; keep blocked work visibly dependent or draft. Creating labels, merging, releasing and bulk closing issues require their own scope.
 

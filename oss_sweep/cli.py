@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .budget import BudgetLedger
 from .config import DEFAULT_CONFIG, load_config, update_config
-from .github import GitHubClient, GitHubError, GitHubRateLimitError
+from .github import GitHubClient, GitHubError, GitHubRateLimitError, validate_base_branch
 from . import providers
 from .proposals import check_diff, parse_proposal
 from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, task_id, validate_task
@@ -27,13 +27,20 @@ from .queue import TaskQueue
 from .worker import run_worker, validate_options
 from .diagnostics import diagnose
 from .presentation import render
+from .pr_feedback import read_pull_request_feedback
 from .repositories import RepositoryStore
+from .fleet import CachedSource, partition
+from .supervisor import add_supervisor_parser, supervisor_command
+from .alerts import AlertStore, monitor_pull_requests
+from .bundle import add_bundle_parser, bundle_command
+from . import gate
 
 
 MAX_INPUT_BYTES = 2 * 1024 * 1024
 _MAX_INT = 2**63 - 1
 _JSON_OUTPUT = ContextVar("oss_sweep_json_output", default=False)
 _UPGRADE_COMMANDS = ("upgrade-libs", "upgrade-deps")
+_MAX_EXPLICIT_ISSUES = 100
 
 
 def _emit(value, stream=None):
@@ -162,6 +169,8 @@ def _save_result(state, task, text, route, usage, error=None, result_sink=None):
               "proposal": proposal, "diff_check": checked,
               "tests": "not_run", "builds": "not_run", "benchmarks": "not_run",
               "commands_executed": False, "publication": "local_only"}
+    if "base_branch" in task:
+        report["base_branch"] = task["base_branch"]
     if "issue" in task:
         report["issue"] = {key: task["issue"][key] for key in ("number", "url", "title", "updated_at")}
     for key in ("provider", "model", "attempt", "reservation_id", "reserved_tokens", "reserved_microusd", "overrun"):
@@ -181,12 +190,15 @@ def _save_result(state, task, text, route, usage, error=None, result_sink=None):
     return 2 if error else (3 if checked["status"] == "invalid" else 0)
 
 
-def _review(args, config, state, result_sink=None, queued_task=None):
+def _review(args, config, state, result_sink=None, queued_task=None, *, audit=None):
     task = _read_task(args.task, config["limits"]) if queued_task is None else _check_task_limits(queued_task, config["limits"])
-    prompt = build_prompt(task, config["limits"]["max_context_bytes"])
+    prompt = audit[1] if audit else build_prompt(task, config["limits"]["max_context_bytes"])
+    system = gate.SYSTEM if audit else providers.SYSTEM_PROMPT
     rates = _rates(config)
     maximum_output = config["limits"]["max_output_tokens"]
-    estimated_input = len((providers.SYSTEM_PROMPT + prompt).encode("utf-8")) + 2048
+    if audit:
+        maximum_output = min(maximum_output, 1024)
+    estimated_input = len((system + prompt).encode("utf-8")) + 2048
     reserved_tokens = estimated_input + maximum_output
     reserved_cost = _cost(estimated_input, maximum_output, rates)
     attempt = args.attempt
@@ -213,13 +225,16 @@ def _review(args, config, state, result_sink=None, queued_task=None):
         raise ValueError("Manual mode is enabled. Export a task for your own agent, or configure a model and run: python -m oss_sweep doctor")
     providers.validate_config(settings)
     job_key = f"{task['id']}:{settings['kind']}:{model}:{attempt}"
+    if audit:
+        job_key = f"audit:{audit[0]['head']}:{audit[0]['patch_sha256']}:{job_key}"
     reservation = ledger.reserve(reserved_tokens, reserved_cost, job_key)
     route = f"{settings['kind']}-{attempt}-{hashlib.sha256(job_key.encode()).hexdigest()[:12]}"
     provenance = {"provider": settings["kind"], "model": model, "attempt": attempt,
                   "reservation_id": reservation, "reserved_tokens": reserved_tokens,
                   "reserved_microusd": reserved_cost}
     try:
-        result = providers.complete(settings, prompt, maximum_output)
+        options = {"system_prompt": system} if audit else {}
+        result = providers.complete(settings, prompt, maximum_output, **options)
     except providers.ProviderError as failure:
         if failure.input_tokens is not None and failure.output_tokens is not None:
             usage = _usage(failure.input_tokens, failure.output_tokens, rates)
@@ -229,7 +244,12 @@ def _review(args, config, state, result_sink=None, queued_task=None):
             ledger.fail_closed(reservation)
             usage = {"tracked": True, "accounting": "full_reservation_charged_usage_unknown",
                      "total_tokens": reserved_tokens, "microusd": reserved_cost, "overrun": None}
+        if failure.retry_after_seconds is not None:
+            usage["retry_after_seconds"] = failure.retry_after_seconds
         usage.update(provenance)
+        if audit:
+            _emit(gate.save_audit(state, audit[0], "", usage, str(failure)), sys.stderr)
+            return 2
         return _save_result(state, task, "", route, usage, str(failure), result_sink=result_sink)
     except (Exception, KeyboardInterrupt):
         ledger.fail_closed(reservation)
@@ -238,6 +258,10 @@ def _review(args, config, state, result_sink=None, queued_task=None):
     ledger.settle(reservation, usage["total_tokens"], usage["microusd"])
     usage.update(provenance)
     usage["overrun"] = usage["total_tokens"] > reserved_tokens or usage["microusd"] > reserved_cost
+    if audit:
+        event = gate.save_audit(state, audit[0], result.text, usage)
+        _emit(event)
+        return 0 if event.get("verdict") == "approve" else 3
     return _save_result(state, task, result.text, route, usage, result_sink=result_sink)
 
 
@@ -313,7 +337,7 @@ def _repo_store(args):
     return RepositoryStore(path.resolve())
 
 
-def _skill_command(args):
+def _skill_command(args, managed_launcher=None):
     from .skill_install import install_skill
     checkout = Path(__file__).resolve().parent.parent
     project_root = checkout if (checkout / "pyproject.toml").is_file() and (checkout / "oss_sweep" / "__main__.py").is_file() else None
@@ -337,8 +361,10 @@ def _skill_command(args):
             event["next_command"] = "python -m oss_sweep skill install" + (" --agent " + args.agent if args.agent != "codex" else "")
         _emit(event)
         return 0
+    workspace = args.workspace.expanduser().resolve() if args.workspace else None
     result = install_skill(source, destination, project_root=project_root,
-                           workspace=args.workspace.expanduser().resolve() if args.workspace else None)
+                           workspace=workspace or (Path.cwd() if managed_launcher else None),
+                           managed_launcher=managed_launcher)
     _emit({**result, "status": "skill_installed", "agent": args.agent,
            "invocation": "$oss-sweep" if args.agent == "codex" else "/oss-sweep",
            "note": "The skill uses the host agent by default; provider workers remain an explicit alternative."})
@@ -381,11 +407,12 @@ def _prepare_campaign(args, config, state, *, using_default_limits=False):
     repositories = _selected_repositories(args)
     if args.out and len(repositories) != 1:
         raise ValueError("--out names one task file. Omit it when preparing multiple repositories.")
-    client = GitHubClient()
+    client = CachedSource(GitHubClient(), state / "source.sqlite3")
     events, failures = [], []
     for repository in repositories:
         try:
-            task = prepare_task(client, repository, args.kind, args.objective, args.target, args.file, config["limits"])
+            task = prepare_task(client, repository, args.kind, args.objective, args.target, args.file, config["limits"],
+                                base_branch=args.base_branch)
             path = _write_json(args.out or state / "tasks" / f"{task['id']}.json", task)
             event = {"status": "task_prepared", "task_id": task["id"], "task": str(path),
                      "repository": task["repository"], "base_sha": task["base_sha"],
@@ -393,6 +420,8 @@ def _prepare_campaign(args, config, state, *, using_default_limits=False):
                      "files": [file["path"] for file in task["files"]], "hints": task["hints"],
                      "tree_truncated": task["tree_truncated"], "omitted_count": len(task["omitted"]),
                      "tests": "not_run", "commands_executed": False, "using_default_limits": using_default_limits}
+            if "base_branch" in task:
+                event["base_branch"] = task["base_branch"]
             if args.enqueue:
                 event["queue"] = _queue(state).enqueue(task)
                 event["next_command"] = "python -m oss_sweep worker --dry-run"
@@ -417,6 +446,22 @@ def _command_text(arguments):
     return "python -m oss_sweep " + shlex.join(map(str, arguments))
 
 
+def _reported_assignees(record, *, cached):
+    assignees = record.get("assignees")
+    if not isinstance(assignees, dict):
+        return None
+    logins, total = assignees.get("logins"), assignees.get("total")
+    if not isinstance(logins, list) or type(total) is not int or total < len(logins):
+        return None
+    return {"logins": logins, "total": total, "source": "cache" if cached else "github"}
+
+
+def _branch_conflict(repository, number, saved, requested):
+    return {"repository": repository, "issue": number, "base_branch": saved,
+            "requested_base_branch": requested,
+            "reason": "Saved task targets a different base branch; use --refresh to prepare it again"}
+
+
 def _issue_campaign(args, config, state, *, using_default_limits=False):
     from .issues import IssueCatalog, IssueSource, check_issue_scope, prepare_issue_task
     if not 1 <= args.limit <= 10000 or not 1 <= args.max_tasks <= 1000 or not 0 <= args.comments <= 5:
@@ -427,15 +472,22 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         raise ValueError("--resume uses a saved cursor; do not combine it with --from-cache, --issue or manual cursors")
     if args.issue and (args.all or args.start_page != 1 or args.start_offset):
         raise ValueError("--issue selects issue numbers directly; do not combine it with --all or manual cursors")
-    if any(number < 1 for number in args.issue) or len(args.issue) > 100:
-        raise ValueError("Select at most 100 positive --issue numbers")
+    if any(number < 1 for number in args.issue) or len(args.issue) > _MAX_EXPLICIT_ISSUES:
+        raise ValueError(f"Select at most {_MAX_EXPLICIT_ISSUES} positive --issue numbers")
     if args.refresh and not (args.prepare or args.enqueue):
         raise ValueError("Use --refresh with --prepare or --enqueue")
     prepare_tasks = args.prepare or args.enqueue
+    screen_assignments = args.skip_assigned and not prepare_tasks
+    if args.base_branch is not None:
+        if not prepare_tasks:
+            raise ValueError("Use --base-branch with --prepare or --enqueue")
+        validate_base_branch(args.base_branch)
+    branch_args = ["--base-branch", args.base_branch] if args.base_branch is not None else []
     screen_links = args.skip_linked_prs and not prepare_tasks
-    if args.after_issue and not (args.from_cache and (prepare_tasks or screen_links)):
+    screen_only = screen_assignments or screen_links
+    if args.after_issue and not (args.from_cache and (prepare_tasks or screen_only)):
         raise ValueError(
-            "Use --after-issue with --from-cache and --prepare, --enqueue or --skip-linked-prs"
+            "Use --after-issue with --from-cache and --prepare, --enqueue, --skip-assigned or --skip-linked-prs"
         )
     labels = list(dict.fromkeys(label.strip() for value in args.label for label in value.split(",")))
     if len(labels) > 30 or any(not label or len(label) > 100 or any(ord(char) < 32 for char in label) for label in labels):
@@ -464,12 +516,28 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         raise ValueError("No cached issues. Run: python -m oss_sweep issues REPO --all")
     catalog = (IssueCatalog(catalog_path, read_only=args.dry_run) if catalog_path.is_file() or not args.dry_run else None)
     client = GitHubClient()
+    if not args.dry_run:
+        client = CachedSource(client, state / "source.sqlite3")
     scans, events, skipped, failures, merged_prs = [], [], [], [], []
     slots, deferred = args.max_tasks, 0
-    last_attempt = None
+    last_link_check = None
+    link_deferred = False
     rate_limited = False
     order_args = ["--newest-first"] if args.newest_first else []
     issue_fields = ("number", "url", "title", "state", "labels", "updated_at")
+    check_assignments = args.skip_assigned and args.from_cache
+    assignment_limit = min(args.max_tasks * 5, 1000) if check_assignments else 0
+    assignment_checks, assignment_deferred = 0, {}
+    work_args = ["--enqueue" if args.enqueue else "--prepare"] if prepare_tasks else []
+    work_args += [*branch_args, "--max-tasks", str(args.max_tasks), "--comments", str(args.comments)]
+    if args.skip_assigned:
+        work_args.append("--skip-assigned")
+    if args.skip_linked_prs:
+        work_args.append("--skip-linked-prs")
+    if args.refresh:
+        work_args += ["--refresh"]
+    for path in args.file:
+        work_args += ["--file", path]
     for repository in repositories:
         current_issue = None
         try:
@@ -480,7 +548,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 if checkpoint is None:
                     raise ValueError("No saved scan for this repository, state, labels and order. Start a scan without --resume")
                 if checkpoint.get("complete"):
-                    next_step = "screen cached issues" if screen_links else "prepare tasks"
+                    next_step = "screen cached issues" if screen_only else "prepare tasks"
                     skipped.append({"repository": repository,
                                     "reason": f"The saved scan is complete. Use --from-cache to {next_step} or start a new scan"})
                     continue
@@ -522,96 +590,125 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                                    "--state", args.state, "--all", "--resume", "--max-pages", str(args.max_pages), *order_args]
                     for label in labels:
                         resume_args += ["--label", label]
-                    if screen_links:
-                        resume_args += ["--skip-linked-prs", "--max-tasks", str(args.max_tasks)]
+                    if args.skip_assigned or args.skip_linked_prs or branch_args:
+                        resume_args += work_args
                     scan["resume_command"] = _command_text(resume_args)
-            scan["issues"] = [] if screen_links else [
-                {key: record[key] for key in issue_fields} for record in records
+            scan["issues"] = [] if screen_only else [
+                {**{key: record[key] for key in issue_fields},
+                 "assignees": _reported_assignees(record, cached=args.from_cache)}
+                for record in records
             ]
             scans.append(scan)
             if scan.get("rate_limited"):
                 rate_limited = True
                 break
-            if not (prepare_tasks or screen_links):
+            if not (prepare_tasks or screen_only):
                 continue
-            source = IssueSource(client, repository) if prepare_tasks else None
+            source = IssueSource(client, repository, base_branch=args.base_branch) if prepare_tasks else None
             if args.skip_linked_prs:
                 records.sort(key=lambda issue: issue["number"], reverse=args.newest_first)
             for record in records:
                 number = record["number"]
                 current_issue = number
                 previous = catalog.prepared(repository, number) if prepare_tasks and catalog else None
-                previous_failure = catalog.failure(repository, number) if prepare_tasks and catalog else None
-                if previous_failure and not args.refresh:
+                previous_failure = (catalog.failure(repository, number, base_branch=args.base_branch)
+                                    if prepare_tasks and catalog and previous is None and not args.refresh else None)
+                if previous_failure:
                     skipped.append({"repository": repository, "issue": number,
                                     "reason": "Preparation failed earlier; use --refresh --issue " + str(number) + " to retry",
                                     "previous_error": previous_failure})
+                    continue
+                if previous and not args.refresh and previous.get("base_branch") != args.base_branch:
+                    skipped.append(_branch_conflict(repository, number, previous.get("base_branch"), args.base_branch))
                     continue
                 if previous and not args.refresh and (not args.enqueue or previous["enqueued"]):
                     skipped.append({"repository": repository, "issue": number, "task_id": previous["task_id"],
                                     "task": str(state / "tasks" / f"{previous['task_id']}.json"),
                                     "reason": "Issue already has prepared work; use --refresh to regenerate its context"})
                     continue
-                if slots == 0:
+                if (prepare_tasks or screen_links) and slots == 0:
+                    deferred += 1
+                    link_deferred |= args.skip_linked_prs
+                    continue
+                if check_assignments and assignment_checks == assignment_limit:
+                    assignment_deferred.setdefault(repository, []).append(number)
                     deferred += 1
                     continue
-                slots -= 1
-                last_attempt = f"{repository}#{number}"
-                if args.skip_linked_prs:
-                    try:
-                        if screen_links and args.from_cache:
-                            record = client.issue(repository, number)
-                            if not args.dry_run:
-                                catalog.save_page(repository, [record])
-                            if not matches_issue(record):
-                                skipped.append({"repository": repository, "issue": number,
-                                                "reason": "Current issue no longer matches the requested state/labels"})
-                                continue
-                        linked_pr, merged_pr = client.linked_work_pull_requests(repository, number)
-                    except GitHubRateLimitError:
-                        raise
-                    except (GitHubError, ValueError) as error:
-                        failures.append({"repository": repository, "issue": number, "error": str(error)})
-                        continue
-                    if linked_pr:
-                        skipped.append({"repository": repository, "issue": number,
-                                        "reason": "An open pull request links to work on this issue",
-                                        "pull_request": linked_pr})
-                        continue
-                    if merged_pr:
-                        merged_prs.append({"repository": repository, "issue": number,
-                                           "pull_request": merged_pr["url"], "base_branch": merged_pr["base_branch"],
-                                           "merged_at": merged_pr["merged_at"]})
-                if source is None:
-                    scan["issues"].append({key: record[key] for key in issue_fields})
-                    continue
+                if not args.skip_assigned:
+                    slots -= 1
+                checking_assignment = check_assignments
                 try:
                     reused = previous is not None and not args.refresh
+                    cached = args.from_cache
+                    if args.skip_linked_prs and not args.skip_assigned:
+                        last_link_check = f"{repository}#{number}"
+                    if cached and (args.skip_assigned or not reused):
+                        if check_assignments:
+                            assignment_checks += 1
+                        record = client.issue(repository, number)
+                        cached = False
+                        if catalog and not args.dry_run:
+                            catalog.save_page(repository, [record])
+                        if not matches_issue(record):
+                            skipped.append({"repository": repository, "issue": number,
+                                            "reason": "Current issue no longer matches the requested state/labels"})
+                            continue
+                    assignees = _reported_assignees(record, cached=cached)
+                    if args.skip_assigned:
+                        if assignees is None or assignees["total"] > 0:
+                            skipped.append({"repository": repository, "issue": number, "assignees": assignees,
+                                            "reason": "Issue assignment is unknown" if assignees is None else "Issue is assigned"})
+                            continue
+                        if prepare_tasks or screen_links:
+                            slots -= 1
+                    checking_assignment = False
+                    if args.skip_linked_prs:
+                        if args.skip_assigned:
+                            last_link_check = f"{repository}#{number}"
+                        try:
+                            linked_pr, merged_pr = client.linked_work_pull_requests(repository, number)
+                        except GitHubRateLimitError:
+                            raise
+                        except (GitHubError, ValueError) as error:
+                            failures.append({"repository": repository, "issue": number, "error": str(error)})
+                            continue
+                        if linked_pr:
+                            skipped.append({"repository": repository, "issue": number, "assignees": assignees,
+                                            "reason": "An open pull request links to work on this issue",
+                                            "pull_request": linked_pr})
+                            continue
+                        if merged_pr:
+                            merged_prs.append({"repository": repository, "issue": number,
+                                               "pull_request": merged_pr["url"], "base_branch": merged_pr["base_branch"],
+                                               "merged_at": merged_pr["merged_at"]})
+                    if screen_only:
+                        scan["issues"].append({**{key: record[key] for key in issue_fields},
+                                               "assignees": assignees})
+                        continue
                     if reused:
                         task = _read_task(state / "tasks" / f"{previous['task_id']}.json", config["limits"])
                     else:
-                        if args.from_cache:
-                            record = client.issue(repository, number)
-                            if catalog and not args.dry_run:
-                                catalog.save_page(repository, [record])
-                            if not matches_issue(record):
-                                skipped.append({"repository": repository, "issue": number,
-                                                "reason": "Current issue no longer matches the requested state/labels"})
-                                continue
                         task = prepare_issue_task(source, record, config["limits"], requested_files=args.file,
                                                   comments_limit=args.comments)
-                    check_issue_scope(task, repository, number)
+                    check_issue_scope(task, repository, number, base_branch=args.base_branch)
                     event = {"repository": repository, "issue": number, "issue_url": record["url"],
+                             "assignees": assignees,
                              "task_id": task["id"], "base_sha": task["base_sha"], "reused": reused,
                              "files": [file["path"] for file in task["files"]], "tests": "not_run",
                              "comments_complete": task["issue"]["comments_complete"],
                              "body_truncated": task["issue"]["body_truncated"]}
+                    if "base_branch" in task:
+                        event["base_branch"] = task["base_branch"]
                     if not args.dry_run:
                         path = _write_json(state / "tasks" / f"{task['id']}.json", task)
-                        mapping = catalog.register(repository, number, task["id"], refresh=args.refresh)
+                        mapping = catalog.register(repository, number, task["id"], refresh=args.refresh,
+                                                   base_branch=args.base_branch)
+                        if mapping.get("base_branch") != args.base_branch:
+                            skipped.append(_branch_conflict(repository, number, mapping.get("base_branch"), args.base_branch))
+                            continue
                         if mapping["task_id"] != task["id"]:
                             task = _read_task(state / "tasks" / f"{mapping['task_id']}.json", config["limits"])
-                            check_issue_scope(task, repository, number)
+                            check_issue_scope(task, repository, number, base_branch=args.base_branch)
                             event.update(task_id=task["id"], base_sha=task["base_sha"], reused=True,
                                          files=[file["path"] for file in task["files"]],
                                          comments_complete=task["issue"]["comments_complete"], body_truncated=task["issue"]["body_truncated"])
@@ -625,8 +722,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     raise
                 except (ValueError, OSError, GitHubError, sqlite3.Error) as error:
                     failures.append({"repository": repository, "issue": number, "error": str(error)})
-                    if catalog and not args.dry_run:
-                        catalog.record_failure(repository, number, error)
+                    if prepare_tasks and catalog and not args.dry_run and not checking_assignment:
+                        catalog.record_failure(repository, number, error, base_branch=args.base_branch)
         except GitHubRateLimitError as error:
             failure = {"repository": repository, "error": str(error)}
             if current_issue is not None:
@@ -639,22 +736,21 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     command_prefix = ["--config", str(args.config.resolve()), "--state-dir", str(state)]
     next_arguments = command_prefix + (["worker", "--dry-run"] if args.enqueue else
         ["export-task", events[0]["task"]] if events and not args.dry_run else
-        ["issues", *repositories, "--state", args.state, "--from-cache", "--max-tasks", str(args.max_tasks), *order_args])
+        ["issues", *repositories, "--state", args.state, "--from-cache", *order_args])
     if not args.enqueue and not (events and not args.dry_run):
-        if screen_links:
+        if screen_only:
             next_arguments += ["--repo-limit", str(args.repo_limit)]
-        else:
-            next_arguments += ["--prepare"]
-        if args.skip_linked_prs:
-            next_arguments += ["--skip-linked-prs"]
+        elif not prepare_tasks:
+            next_arguments.append("--prepare")
+        next_arguments += work_args
         for label in labels:
             next_arguments += ["--label", label]
         for number in args.issue:
             next_arguments += ["--issue", str(number)]
     if args.dry_run or rate_limited:
         next_arguments = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit), "--state", args.state,
-                                           "--max-tasks", str(args.max_tasks), "--comments", str(args.comments), *order_args]
-        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_linked_prs"):
+                                           "--max-tasks", str(args.max_tasks), "--comments", str(args.comments), *order_args, *branch_args]
+        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_assigned", "skip_linked_prs"):
             if getattr(args, name):
                 next_arguments += ["--" + name.replace("_", "-")]
         if not args.all:
@@ -670,29 +766,41 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             next_arguments += ["--out", str(args.out.resolve())]
         if args.after_issue:
             next_arguments += ["--after-issue", args.after_issue]
+    continuations = []
+    for repository, numbers in assignment_deferred.items():
+        arguments = command_prefix + ["issues", repository, "--from-cache", "--state", args.state,
+                                      *order_args, *work_args]
+        for label in labels:
+            arguments += ["--label", label]
+        for offset in range(0, len(numbers), _MAX_EXPLICIT_ISSUES):
+            batch = numbers[offset:offset + _MAX_EXPLICIT_ISSUES]
+            follow_up = arguments + [value for number in batch for value in ("--issue", str(number))]
+            continuations.append({"repository": repository, "issues": batch, "command": _command_text(follow_up)})
+            if len(continuations) == 1 and not events and not rate_limited:
+                next_arguments = follow_up
     preparation_resume = None
-    if deferred and last_attempt and args.skip_linked_prs and not (args.dry_run or rate_limited):
+    if link_deferred and last_link_check and not (args.dry_run or rate_limited):
         resume_args = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit),
-                                        "--state", args.state, "--from-cache", "--after-issue", last_attempt,
-                                        "--max-tasks", str(args.max_tasks), "--comments", str(args.comments),
-                                        "--skip-linked-prs", *order_args]
-        if prepare_tasks:
-            resume_args.append("--enqueue" if args.enqueue else "--prepare")
-        if args.refresh:
-            resume_args += ["--refresh"]
-        for flag, values in (("--label", labels), ("--issue", args.issue), ("--file", args.file)):
+                                        "--state", args.state, "--from-cache", "--after-issue", last_link_check,
+                                        *order_args, *work_args]
+        for flag, values in (("--label", labels), ("--issue", args.issue)):
             for value in values:
                 resume_args += [flag, str(value)]
         preparation_resume = _command_text(resume_args)
         if not events:
             next_arguments = resume_args
-    result = {"status": "issues_prepared" if args.prepare or args.enqueue else "issues_scanned",
+    result = {"status": "issues_prepared" if prepare_tasks else "issues_scanned",
               "repositories": scans, "tasks": events, "skipped": skipped, "failures": failures,
               "merged_pull_requests": merged_prs,
               "deferred_issues": deferred,
               "issues_seen": sum(scan["returned"] for scan in scans), "dry_run": args.dry_run,
               "queued": args.enqueue and not args.dry_run, "calls_made": 0, "using_default_limits": using_default_limits,
               "next_command": _command_text(next_arguments)}
+    if args.skip_assigned:
+        result["skip_assigned"] = True
+    if check_assignments:
+        result["assignment_checks"] = {"made": assignment_checks, "limit": assignment_limit,
+                                       "continuations": continuations}
     if screen_links:
         result["link_screened"] = True
     if rate_limited:
@@ -734,6 +842,8 @@ def _upgrade_campaign(args, config, state, *, using_default_limits=False):
     objective += (" Retain the project's existing minimum Python version unless a required change is explicitly justified."
                   " Use only verified release candidates in task hints for new version numbers. If candidates are absent or incompatible, explain missing evidence and return an empty diff rather than guessing.")
     client, pypi, npm = GitHubClient(), PyPIClient(), NpmClient()
+    if not args.dry_run:
+        client = CachedSource(client, state / "source.sqlite3")
     lookup_state = {"requests": 0, "cache": {}}
     def lookup(ecosystem, name):
         return (pypi if ecosystem in ("python", "pypi") else npm).latest(name)
@@ -744,7 +854,7 @@ def _upgrade_campaign(args, config, state, *, using_default_limits=False):
                 _emit({"status": "reading_dependencies", "repository": repository,
                        "note": "Reading pinned manifests and bounded registry metadata; no model calls."}, sys.stderr)
             task = prepare_dependency_task(client, repository, config["limits"], packages=packages,
-                                           target_python=args.python, objective=objective.strip())
+                                           target_python=args.python, objective=objective.strip(), base_branch=args.base_branch)
             inventory = dependency_inventory(task["files"])
             if packages:
                 inventory["dependencies"] = [item for item in inventory["dependencies"]
@@ -759,6 +869,8 @@ def _upgrade_campaign(args, config, state, *, using_default_limits=False):
             event = {"task_id": task["id"], "repository": task["repository"], "kind": task["kind"],
                      "target": task["target"], "files": [file["path"] for file in task["files"]],
                      "hints": task["hints"], **stats}
+            if "base_branch" in task:
+                event.update(base_branch=task["base_branch"], base_sha=task["base_sha"])
             if not args.dry_run:
                 event["task"] = str(_write_json(args.out or state / "tasks" / f"{task['id']}.json", task))
                 if args.enqueue:
@@ -926,19 +1038,40 @@ def _worker_command(args, config, state):
 def _selection_options(parser):
     parser.add_argument("repository", nargs="*", metavar="REPO", help="GitHub names/URLs; defaults to saved repositories")
     parser.add_argument("--group", action="append", default=[], help="Use a saved group; repeat to combine groups")
-    parser.add_argument("--exclude", action="append", default=[], help="Exclude a repository from this invocation")
+    parser.add_argument("--exclude", action="append", default=[], help="Exclude OWNER/REPO or OWNER/* from this invocation")
     parser.add_argument("--limit", type=int, default=20, help="Maximum selected repositories (default: 20, maximum: 100)")
 
 
 def _parser():
     parser = argparse.ArgumentParser(prog="oss-sweep", description="Budgeted AI maintenance proposals for open source.",
-        epilog="New here? Try: python -m oss_sweep demo\nThen: python -m oss_sweep init   and   python -m oss_sweep doctor",
+        epilog=("New here? Try: python -m oss_sweep demo\n"
+                "Then: python -m oss_sweep init   and   python -m oss_sweep doctor\n\n"
+                "GitHub reads use GITHUB_TOKEN first. If it is unset or empty, they use GH_TOKEN."),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", type=Path, default=Path("oss-sweep.toml"))
     parser.add_argument("--state-dir", type=Path, default=Path(".oss-sweep"))
     parser.add_argument("--repos-file", type=Path, help="Shareable repository registry (default: beside the configuration)")
     parser.add_argument("--json", action="store_true", help="Print structured JSON for scripts")
     commands = parser.add_subparsers(dest="command", required=True)
+    managed = commands.add_parser("managed", help="Install a separate, self-updating launcher")
+    install = managed.add_subparsers(dest="action", required=True).add_parser(
+        "install", help="Fetch verified upstream source into a new private directory")
+    install.add_argument("root", type=Path)
+    install.add_argument("--gh", type=Path, help="GitHub CLI executable for scheduled monitoring")
+    add_supervisor_parser(commands)
+    add_bundle_parser(commands)
+    gate.add_gate_parser(commands)
+    monitor = commands.add_parser("monitor", help="Check authored GitHub PRs for new intervention requests")
+    monitor.add_argument("--desktop", action="store_true")
+    monitor.add_argument("--inbox", type=Path, help="Save a searchable local HTML report of active alerts")
+    monitor.add_argument("--max-pages", type=int, default=10)
+    alerts = commands.add_parser("alerts", help="Read the local intervention inbox")
+    alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
+    fleet = commands.add_parser("fleet", help="Partition a text inventory into stable per-PC repository lists")
+    fleet.add_argument("inventory", type=Path)
+    fleet.add_argument("--workers", type=int, required=True)
+    fleet.add_argument("--batch-size", type=int, default=20)
+    fleet.add_argument("--out", type=Path, required=True)
     skill = commands.add_parser("skill", help="Install the reusable OSS Sweep workflow for your coding agent")
     skill.add_argument("skill_action", choices=("show", "install"), nargs="?", default="show")
     skill.add_argument("--agent", choices=("codex", "claude", "antigravity"), default="codex")
@@ -962,12 +1095,21 @@ def _parser():
     configure.add_argument("--input-rate")
     configure.add_argument("--output-rate")
     commands.add_parser("doctor", help="Check setup and show the next step; uses no inference")
-    discover = commands.add_parser("discover", help="Search a bounded set of public GitHub repositories")
-    discover.add_argument("--query", required=True)
+    pr_limit = commands.add_parser("pr-limit", help="Check an author's GitHub pull request limit")
+    pr_limit.add_argument("repo", metavar="OWNER/REPO")
+    pr_limit.add_argument("--author", required=True, help="GitHub login to count")
+    pr_limit.add_argument("--limit", required=True, type=int, help="Maximum pull requests in the selected window")
+    pr_limit.add_argument("--since", help="Inclusive UTC start date or timestamp (default: current UTC day)")
+    discover = commands.add_parser("discover", help="Find a bounded set of public GitHub repositories")
+    discovery_source = discover.add_mutually_exclusive_group(required=True)
+    discovery_source.add_argument("--query", help="GitHub repository search query")
+    discovery_source.add_argument("--starred-by", metavar="USER", help="Public repositories starred by a GitHub user")
     discover.add_argument("--limit", type=int, default=30)
+    discover.add_argument("--start-page", type=int, default=1, help="First GitHub page for --starred-by")
+    discover.add_argument("--start-offset", type=int, default=0, help="Number of raw entries to skip on the first starred page")
     discover.add_argument("--out", type=Path)
-    discover.add_argument("--save", action="store_true", help="Save search results to your repository list")
-    discover.add_argument("--group", help="Save search results in this named group")
+    discover.add_argument("--save", action="store_true", help="Save candidates to your repository list")
+    discover.add_argument("--group", help="Save candidates in this named group")
     repos = commands.add_parser("repos", help="Choose repositories by name, URL, file, or saved search")
     repos.set_defaults(repos_action="list")
     repos.add_argument("--group", default=None)
@@ -985,7 +1127,7 @@ def _parser():
     issues = commands.add_parser("issues", help="Scan GitHub issues and optionally prepare issue-linked fix proposals")
     issues.add_argument("repository", nargs="*", metavar="REPO", help="GitHub names/URLs; defaults to saved repositories")
     issues.add_argument("--group", action="append", default=[])
-    issues.add_argument("--exclude", action="append", default=[])
+    issues.add_argument("--exclude", action="append", default=[], help="Exclude OWNER/REPO or OWNER/* from this invocation")
     issues.add_argument("--repo-limit", type=int, default=20, help="Maximum selected repositories (1–100)")
     issue_count = issues.add_mutually_exclusive_group()
     issue_count.add_argument("--all", action="store_true", help="Enumerate all matching issue pages, with resumable page limits")
@@ -995,14 +1137,16 @@ def _parser():
     issues.add_argument("--issue", type=int, action="append", default=[], help="Select an issue number directly; repeat for several")
     issues.add_argument("--prepare", action="store_true", help="Prepare bounded tasks for model review after scanning")
     issues.add_argument("--enqueue", action="store_true", help="Prepare tasks and add them to the budgeted worker queue")
+    issues.add_argument("--skip-assigned", action="store_true",
+                        help="Skip issues that are assigned or have unknown assignment status")
     issues.add_argument("--skip-linked-prs", action="store_true",
-                        help="Skip issues with an open pull request linked to the work (requires GITHUB_TOKEN)")
+                        help="Skip issues with an open pull request linked to the work (requires GITHUB_TOKEN or GH_TOKEN)")
     issues.add_argument("--max-tasks", type=int, default=20,
                         help="Maximum preparation attempts or standalone link checks across repositories (1–1000)")
     issues.add_argument("--comments", type=int, default=3, help="Include up to this many comments per prepared issue (0–5)")
     issues.add_argument("--file", action="append", default=[], help="Explicit source file; otherwise use mentioned files and bounded source selection")
     issues.add_argument("--from-cache", action="store_true", help="Use cached issues without another backlog enumeration")
-    issues.add_argument("--after-issue", metavar="REPO#NUMBER", help="Continue cached preparation or link screening after this issue")
+    issues.add_argument("--after-issue", metavar="REPO#NUMBER", help="Continue cached preparation or screening after this issue")
     issues.add_argument("--newest-first", action="store_true",
                         help="Start live scans at the newest end of GitHub creation order and read cached issues by descending number")
     issues.add_argument("--resume", action="store_true", help="Continue the saved scan for the same state, labels and order")
@@ -1033,6 +1177,8 @@ def _parser():
     registry_mode.add_argument("--check-latest", dest="offline", action="store_false", help="Check bounded stable-release metadata (default)")
     upgrade.set_defaults(offline=False)
     upgrade.add_argument("--max-lookups", type=int, default=20, help="Maximum registry requests across this invocation (0 to 100)")
+    for command in (prepare, issues, upgrade):
+        command.add_argument("--base-branch", metavar="BRANCH", help="Pin source from this GitHub branch instead of the default branch")
     export = commands.add_parser("export-task", help="Export a prompt for an external model; usage is untracked")
     export.add_argument("task", type=Path)
     export.add_argument("--out", type=Path)
@@ -1059,12 +1205,20 @@ def _parser():
     worker.add_argument("--watch", action="store_true", help="Wait for new work until the dispatch time or job limit")
     worker.add_argument("--poll-seconds", type=float, default=5)
     worker.add_argument("--max-seconds", type=float, default=300, help="Dispatch time limit; does not terminate an in-flight request")
+    feedback = commands.add_parser("pr-feedback", help="Read feedback on an author's previous GitHub pull requests")
+    feedback.add_argument("repo", metavar="OWNER/REPO")
+    feedback.add_argument("--author", required=True, help="Login of the pull request author")
+    feedback.add_argument("--limit", type=int, default=5, help="Pull requests per search page (1–20)")
+    feedback.add_argument("--page", type=int, default=1, help="GitHub search page, starting at 1")
+    feedback.add_argument("--pull-request", type=int, action="append", default=[], metavar="NUMBER",
+                          help="Read a known pull request directly. Repeat for up to 20 PRs.")
+    feedback.add_argument("--max-pages", type=int, default=2, help="Pages per feedback source and pull request (1–10)")
     for command in dict.fromkeys(commands.choices.values()):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     return parser
 
 
-def main(argv=None):
+def main(argv=None, *, managed_launcher=None):
     if sys.version_info < (3, 13):
         print("OSS Sweep requires Python 3.13 or newer. Select a supported interpreter or activate its virtual environment, then retry.", file=sys.stderr)
         return 2
@@ -1077,15 +1231,31 @@ def main(argv=None):
     config_path, state = args.config.resolve(), args.state_dir.resolve()
     output_token = _JSON_OUTPUT.set(args.json)
     try:
+        if args.command == "managed":
+            from .managed import install
+            _emit(install(args.root, args.gh))
+            return 0
         if args.command == "init":
             path = _atomic_write(config_path, _initial_config(args), overwrite=False)
             _emit({"status": "initialized", "config": str(path), "provider": args.provider,
                    "next_command": "python -m oss_sweep doctor"})
             return 0
+        if args.command == "monitor":
+            summary = monitor_pull_requests(state, desktop=args.desktop, max_pages=args.max_pages, inbox=args.inbox)
+            _emit(summary)
+            return 0 if summary["status"] == "ok" else 2
+        if args.command == "alerts":
+            _emit({"status": "inbox", "alerts": AlertStore(state).list(active_only=not args.all)})
+            return 0
+        if args.command == "fleet":
+            if args.out.exists():
+                raise ValueError("Use a new output directory for this fleet plan")
+            _emit(partition(args.inventory, args.out, args.workers, args.batch_size))
+            return 0
         if args.command == "demo":
             return _demo(state)
         if args.command == "skill":
-            return _skill_command(args)
+            return _skill_command(args, managed_launcher)
         if args.command == "doctor":
             result = diagnose(config_path, state)
             _emit(result)
@@ -1094,8 +1264,38 @@ def main(argv=None):
             return _queue_command(args, state)
         if args.command == "repos":
             return _repos_command(args)
+        if args.command == "pr-limit":
+            if args.limit < 1:
+                raise ValueError("--limit must be positive")
+            now = datetime.now(timezone.utc)
+            client = GitHubClient()
+            if args.since is None:
+                today = now.date()
+                opened = client.count_pull_requests(args.repo, args.author, today)
+                if datetime.now(timezone.utc).date() != today:
+                    raise ValueError("The UTC date changed during the limit check. Run it again.")
+                window = {"utc_date": today.isoformat()}
+            else:
+                since = args.since
+                if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", since):
+                    since += "T00:00:00Z"
+                elif since.endswith("+00:00"):
+                    since = since[:-6] + "Z"
+                through = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+                opened = client.count_pull_requests_since(args.repo, args.author, since, through)
+                window = {"since": since, "through": through}
+            remaining = max(0, args.limit - opened)
+            _emit({"status": "pr_limit_checked", "repository": args.repo, "author": args.author,
+                   **window, "opened": opened, "limit": args.limit, "remaining": remaining})
+            return 0 if remaining else 1
         if args.command == "discover":
-            found = GitHubClient().discover(args.query, args.limit)
+            client = GitHubClient()
+            if args.starred_by is not None:
+                found = client.starred(args.starred_by, args.limit, start_page=args.start_page, start_offset=args.start_offset)
+            else:
+                if args.start_page != 1 or args.start_offset:
+                    raise ValueError("--start-page and --start-offset require --starred-by")
+                found = client.discover(args.query, args.limit)
             if args.save or args.group is not None:
                 store = _repo_store(args)
                 saved = store.add([item["repository"] for item in found["repositories"]], args.group or "default")
@@ -1104,11 +1304,24 @@ def main(argv=None):
                 found["output"] = str(_write_json(args.out, found))
             _emit(found)
             return 0
-        planning = args.command in ("issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
+        if args.command == "pr-feedback":
+            result = read_pull_request_feedback(GitHubClient(), args.repo, args.author, limit=args.limit,
+                                                page=args.page, max_pages=args.max_pages,
+                                                numbers=args.pull_request)
+            _emit(result)
+            return 0 if result["complete"] else 2
+        planning = args.command in ("gate", "bundle", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
         using_default_limits = planning and not config_path.is_file()
         if not config_path.is_file() and not planning:
             raise ValueError(f"No configuration at {config_path}. Start with: python -m oss_sweep init")
         config = tomllib.loads(DEFAULT_CONFIG) if using_default_limits else load_config(config_path)
+        if args.command == "gate":
+            return gate.gate_command(args, config, state)
+        if args.command == "bundle":
+            return bundle_command(args, config, state)
+        if args.command in ("prepare", "issues", *_UPGRADE_COMMANDS):
+            configured_exclusions = config.get("repositories", {}).get("exclude", [])
+            args.exclude = [*configured_exclusions, *args.exclude]
         if args.command == "configure":
             return _configure(args, config_path, config)
         if args.command == "prepare":
@@ -1119,6 +1332,8 @@ def main(argv=None):
             return _upgrade_campaign(args, config, state, using_default_limits=using_default_limits)
         elif args.command == "enqueue":
             return _enqueue(args.paths, config, state)
+        elif args.command == "supervise":
+            return supervisor_command(args, config, state)
         elif args.command == "worker":
             return _worker_command(args, config, state)
         elif args.command == "export-task":
@@ -1140,10 +1355,17 @@ def main(argv=None):
             _emit(summary)
         return 0
     except (ValueError, OSError, sqlite3.Error, GitHubError, providers.ProviderError, InvalidOperation) as error:
+        if args.command == "pr-feedback":
+            _emit({"status": "error", "error": str(error), "next_command": "python -m oss_sweep pr-feedback --help"},
+                  sys.stderr)
+            return 2
         message = (f"Configuration already exists at {config_path}. Check setup with: python -m oss_sweep doctor"
                    if isinstance(error, FileExistsError) else str(error))
         event = {"status": "error", "error": message}
-        if not config_path.is_file() and args.command not in ("demo", "skill", "discover", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
+        if args.command == "pr-limit":
+            event["next_command"] = ("Retry the GitHub limit check before opening a pull request."
+                                     if isinstance(error, GitHubError) else "python -m oss_sweep pr-limit --help")
+        elif not config_path.is_file() and args.command not in ("managed", "demo", "skill", "monitor", "alerts", "fleet", "gate", "bundle", "discover", "pr-feedback", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
             event["next_command"] = "python -m oss_sweep init"
         elif isinstance(error, FileNotFoundError):
             event["error"] = f"File not found: {error.filename}. Use the task or result path printed by the previous command."
