@@ -174,10 +174,25 @@ class TaskQueue:
                 f"SELECT {_SUMMARY_COLUMNS} FROM jobs{where} ORDER BY rowid LIMIT ?", parameters
             )]
 
-    def claim(self, worker_id):
+    def running_ids(self, worker_id):
         _identifier(worker_id, "Worker ID")
         with self._transaction() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE status = 'queued' ORDER BY rowid LIMIT 1").fetchone()
+            return [row["id"] for row in conn.execute(
+                "SELECT id FROM jobs WHERE status = 'running' AND worker_id = ?", (worker_id,)
+            )]
+
+    def claim(self, worker_id, *, resume_id=None):
+        _identifier(worker_id, "Worker ID")
+        with self._transaction() as conn:
+            if resume_id is None:
+                row = conn.execute("SELECT * FROM jobs WHERE status = 'queued' ORDER BY rowid LIMIT 1").fetchone()
+            else:
+                # A scheduled retry must still be blocked by this same worker.
+                # Never claim a cancelled job or another worker's blocked job.
+                row = conn.execute(
+                    "SELECT * FROM jobs WHERE id = ? AND status = 'blocked' AND worker_id = ?",
+                    (_task_key(resume_id), worker_id),
+                ).fetchone()
             if row is None:
                 return None
             task = json.loads(row["task_json"])

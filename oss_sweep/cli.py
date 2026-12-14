@@ -28,6 +28,11 @@ from .worker import run_worker, validate_options
 from .diagnostics import diagnose
 from .presentation import render
 from .repositories import RepositoryStore
+from .fleet import CachedSource, partition
+from .supervisor import add_supervisor_parser, supervisor_command
+from .alerts import AlertStore, monitor_pull_requests
+from .bundle import add_bundle_parser, bundle_command
+from . import gate
 
 
 MAX_INPUT_BYTES = 2 * 1024 * 1024
@@ -181,12 +186,15 @@ def _save_result(state, task, text, route, usage, error=None, result_sink=None):
     return 2 if error else (3 if checked["status"] == "invalid" else 0)
 
 
-def _review(args, config, state, result_sink=None, queued_task=None):
+def _review(args, config, state, result_sink=None, queued_task=None, *, audit=None):
     task = _read_task(args.task, config["limits"]) if queued_task is None else _check_task_limits(queued_task, config["limits"])
-    prompt = build_prompt(task, config["limits"]["max_context_bytes"])
+    prompt = audit[1] if audit else build_prompt(task, config["limits"]["max_context_bytes"])
+    system = gate.SYSTEM if audit else providers.SYSTEM_PROMPT
     rates = _rates(config)
     maximum_output = config["limits"]["max_output_tokens"]
-    estimated_input = len((providers.SYSTEM_PROMPT + prompt).encode("utf-8")) + 2048
+    if audit:
+        maximum_output = min(maximum_output, 1024)
+    estimated_input = len((system + prompt).encode("utf-8")) + 2048
     reserved_tokens = estimated_input + maximum_output
     reserved_cost = _cost(estimated_input, maximum_output, rates)
     attempt = args.attempt
@@ -213,13 +221,16 @@ def _review(args, config, state, result_sink=None, queued_task=None):
         raise ValueError("Manual mode is enabled. Export a task for your own agent, or configure a model and run: python -m oss_sweep doctor")
     providers.validate_config(settings)
     job_key = f"{task['id']}:{settings['kind']}:{model}:{attempt}"
+    if audit:
+        job_key = f"audit:{audit[0]['head']}:{audit[0]['patch_sha256']}:{job_key}"
     reservation = ledger.reserve(reserved_tokens, reserved_cost, job_key)
     route = f"{settings['kind']}-{attempt}-{hashlib.sha256(job_key.encode()).hexdigest()[:12]}"
     provenance = {"provider": settings["kind"], "model": model, "attempt": attempt,
                   "reservation_id": reservation, "reserved_tokens": reserved_tokens,
                   "reserved_microusd": reserved_cost}
     try:
-        result = providers.complete(settings, prompt, maximum_output)
+        options = {"system_prompt": system} if audit else {}
+        result = providers.complete(settings, prompt, maximum_output, **options)
     except providers.ProviderError as failure:
         if failure.input_tokens is not None and failure.output_tokens is not None:
             usage = _usage(failure.input_tokens, failure.output_tokens, rates)
@@ -229,7 +240,12 @@ def _review(args, config, state, result_sink=None, queued_task=None):
             ledger.fail_closed(reservation)
             usage = {"tracked": True, "accounting": "full_reservation_charged_usage_unknown",
                      "total_tokens": reserved_tokens, "microusd": reserved_cost, "overrun": None}
+        if failure.retry_after_seconds is not None:
+            usage["retry_after_seconds"] = failure.retry_after_seconds
         usage.update(provenance)
+        if audit:
+            _emit(gate.save_audit(state, audit[0], "", usage, str(failure)), sys.stderr)
+            return 2
         return _save_result(state, task, "", route, usage, str(failure), result_sink=result_sink)
     except (Exception, KeyboardInterrupt):
         ledger.fail_closed(reservation)
@@ -238,6 +254,10 @@ def _review(args, config, state, result_sink=None, queued_task=None):
     ledger.settle(reservation, usage["total_tokens"], usage["microusd"])
     usage.update(provenance)
     usage["overrun"] = usage["total_tokens"] > reserved_tokens or usage["microusd"] > reserved_cost
+    if audit:
+        event = gate.save_audit(state, audit[0], result.text, usage)
+        _emit(event)
+        return 0 if event.get("verdict") == "approve" else 3
     return _save_result(state, task, result.text, route, usage, result_sink=result_sink)
 
 
@@ -381,7 +401,7 @@ def _prepare_campaign(args, config, state, *, using_default_limits=False):
     repositories = _selected_repositories(args)
     if args.out and len(repositories) != 1:
         raise ValueError("--out names one task file. Omit it when preparing multiple repositories.")
-    client = GitHubClient()
+    client = CachedSource(GitHubClient(), state / "source.sqlite3")
     events, failures = [], []
     for repository in repositories:
         try:
@@ -442,6 +462,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         raise ValueError("No cached issues. Run: python -m oss_sweep issues REPO --all")
     catalog = (IssueCatalog(catalog_path, read_only=args.dry_run) if catalog_path.is_file() or not args.dry_run else None)
     client = GitHubClient()
+    if not args.dry_run:
+        client = CachedSource(client, state / "source.sqlite3")
     scans, events, skipped, failures = [], [], [], []
     slots, deferred = args.max_tasks, 0
     for repository in repositories:
@@ -619,6 +641,8 @@ def _upgrade_campaign(args, config, state, *, using_default_limits=False):
     objective += (" Retain the project's existing minimum Python version unless a required change is explicitly justified."
                   " Use only verified release candidates in task hints for new version numbers. If candidates are absent or incompatible, explain missing evidence and return an empty diff rather than guessing.")
     client, pypi, npm = GitHubClient(), PyPIClient(), NpmClient()
+    if not args.dry_run:
+        client = CachedSource(client, state / "source.sqlite3")
     lookup_state = {"requests": 0, "cache": {}}
     def lookup(ecosystem, name):
         return (pypi if ecosystem in ("python", "pypi") else npm).latest(name)
@@ -824,6 +848,20 @@ def _parser():
     parser.add_argument("--repos-file", type=Path, help="Shareable repository registry (default: beside the configuration)")
     parser.add_argument("--json", action="store_true", help="Print structured JSON for scripts")
     commands = parser.add_subparsers(dest="command", required=True)
+    add_supervisor_parser(commands)
+    add_bundle_parser(commands)
+    gate.add_gate_parser(commands)
+    monitor = commands.add_parser("monitor", help="Check authored GitHub PRs for new intervention requests")
+    monitor.add_argument("--desktop", action="store_true")
+    monitor.add_argument("--inbox", type=Path, help="Save a searchable local HTML report of active alerts")
+    monitor.add_argument("--max-pages", type=int, default=10)
+    alerts = commands.add_parser("alerts", help="Read the local intervention inbox")
+    alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
+    fleet = commands.add_parser("fleet", help="Partition a text inventory into stable per-PC repository lists")
+    fleet.add_argument("inventory", type=Path)
+    fleet.add_argument("--workers", type=int, required=True)
+    fleet.add_argument("--batch-size", type=int, default=20)
+    fleet.add_argument("--out", type=Path, required=True)
     skill = commands.add_parser("skill", help="Install the reusable OSS Sweep workflow for your coding agent")
     skill.add_argument("skill_action", choices=("show", "install"), nargs="?", default="show")
     skill.add_argument("--agent", choices=("codex", "claude", "antigravity"), default="codex")
@@ -961,6 +999,18 @@ def main(argv=None):
             _emit({"status": "initialized", "config": str(path), "provider": args.provider,
                    "next_command": "python -m oss_sweep doctor"})
             return 0
+        if args.command == "monitor":
+            summary = monitor_pull_requests(state, desktop=args.desktop, max_pages=args.max_pages, inbox=args.inbox)
+            _emit(summary)
+            return 0 if summary["status"] == "ok" else 2
+        if args.command == "alerts":
+            _emit({"status": "inbox", "alerts": AlertStore(state).list(active_only=not args.all)})
+            return 0
+        if args.command == "fleet":
+            if args.out.exists():
+                raise ValueError("Use a new output directory for this fleet plan")
+            _emit(partition(args.inventory, args.out, args.workers, args.batch_size))
+            return 0
         if args.command == "demo":
             return _demo(state)
         if args.command == "skill":
@@ -983,11 +1033,15 @@ def main(argv=None):
                 found["output"] = str(_write_json(args.out, found))
             _emit(found)
             return 0
-        planning = args.command in ("issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
+        planning = args.command in ("gate", "bundle", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
         using_default_limits = planning and not config_path.is_file()
         if not config_path.is_file() and not planning:
             raise ValueError(f"No configuration at {config_path}. Start with: python -m oss_sweep init")
         config = tomllib.loads(DEFAULT_CONFIG) if using_default_limits else load_config(config_path)
+        if args.command == "gate":
+            return gate.gate_command(args, config, state)
+        if args.command == "bundle":
+            return bundle_command(args, config, state)
         if args.command == "configure":
             return _configure(args, config_path, config)
         if args.command == "prepare":
@@ -998,6 +1052,8 @@ def main(argv=None):
             return _upgrade_campaign(args, config, state, using_default_limits=using_default_limits)
         elif args.command == "enqueue":
             return _enqueue(args.paths, config, state)
+        elif args.command == "supervise":
+            return supervisor_command(args, config, state)
         elif args.command == "worker":
             return _worker_command(args, config, state)
         elif args.command == "export-task":
@@ -1022,7 +1078,7 @@ def main(argv=None):
         message = (f"Configuration already exists at {config_path}. Check setup with: python -m oss_sweep doctor"
                    if isinstance(error, FileExistsError) else str(error))
         event = {"status": "error", "error": message}
-        if not config_path.is_file() and args.command not in ("demo", "skill", "discover", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
+        if not config_path.is_file() and args.command not in ("demo", "skill", "monitor", "alerts", "fleet", "gate", "bundle", "discover", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
             event["next_command"] = "python -m oss_sweep init"
         elif isinstance(error, FileNotFoundError):
             event["error"] = f"File not found: {error.filename}. Use the task or result path printed by the previous command."

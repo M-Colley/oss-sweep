@@ -262,7 +262,19 @@ def render(data: dict) -> str:
     data = _safe(data)
     status = data.get("status", "")
     lines = []
-    if status == "skill_installed":
+    if status == "inbox" or "alerts" in data and "checked" in data:
+        alerts = data["alerts"]
+        lines = [f"Intervention inbox ({len(alerts)})"]
+        if "checked" in data:
+            lines.append(f"Checked {data['checked']} PRs. New alerts: {len(alerts)}.")
+            if not data.get("complete"):
+                lines.append("Coverage incomplete. Run monitor again to continue.")
+        for item in alerts[:50]:
+            lines.append(_text(item["message"]) + (" " + _text(item["url"]) if item.get("url") else ""))
+        if len(alerts) > 50:
+            lines.append("Use --json to see every alert.")
+        lines.extend(_text(error) for error in data.get("errors", []))
+    elif status == "skill_installed":
         lines = ["OSS Sweep skill installed for " + _text(data.get("agent", "your agent")) + "."]
         lines += _path(data, "destination", "Skill folder") + _path(data, "workspace", "Shared workspace")
         lines.append("Invoke: " + _text(data.get("invocation", "$oss-sweep")))

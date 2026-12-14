@@ -19,6 +19,8 @@ Use `issues` for bounded or resumable GitHub issue inventories and issue-linked 
 
 Use connected GitHub tools or `gh`, when available, for current related PRs, upstream work, full discussions and checks. The CLI does not automatically verify every related PR or upstream blocker. Reuse prepared issue tasks and existing checkouts; choose `--refresh` deliberately rather than regenerating work merely because comments changed.
 
+For a multi-PC pilot, follow the [fleet workflow](references/workflows.md#multi-pc-pilot). Keep one owner per repository and route every reservation through one coordinator. Require a fresh reviewer and Linux and Windows evidence for each pilot candidate. Keep internal messages short by sharing task IDs, exact failures and artifact paths. Write public PRs in complete sentences with observed before and after behavior, validation and limitations.
+
 ## Investigation and implementation
 
 Establish the affected repository, branch/version, concrete failure or performance problem, and acceptance evidence. Check the target project's contribution instructions and relevant existing/upstream work before creating a competing fix. Distinguish actionable work from blocked, already addressed or expert-dependent work.
