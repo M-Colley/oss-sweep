@@ -18,6 +18,10 @@ The monitor requests up to 50 PRs per page and 10 pages per run by default. A Gi
 
 An active condition produces one alert until it clears or its identity changes. A failed status on a new commit qualifies as a new event. A rerun of checks on the same commit can pass through pending without repeating the alert. Each maintainer comment produces at most one alert. Use `alerts --all` for resolved events. All alert history and progress stay in `alerts.sqlite3` under the state directory.
 
+The monitor finishes each page's GitHub requests before opening a write transaction. It saves the alerts and the page position together. A failed transaction leaves the page available for retry. Local workers can record alerts during network requests.
+
+Run `python scripts/benchmark-monitor.py --prs 4200 --repeats 3` from a source checkout to measure local database connections, process CPU time and elapsed time. The script uses simulated GitHub responses and a temporary database. It excludes network requests, inbox rendering and desktop delivery. Measuring energy requires a separate power meter.
+
 Local workers can create alerts through `AlertStore.record(key, message, url=...)` and clear the intervention through `AlertStore.resolve(key)`. Use a stable key that starts with `worker:` for each condition.
 
 

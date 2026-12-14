@@ -132,6 +132,66 @@ class _Cycle:
     checked: int
 
 
+@dataclass(frozen=True)
+class _Change:
+    """A local alert operation. A missing message resolves the condition."""
+
+    key: str
+    message: str | None = None
+    url: str | None = None
+    fingerprint: str = ""
+    once: bool = False
+    keep_head: str | None = None
+
+    def apply(self, connection: sqlite3.Connection) -> dict | None:
+        if self.message is None:
+            connection.execute(
+                """
+                UPDATE alert SET resolved_at = ?
+                WHERE key = ? AND resolved_at IS NULL AND fingerprint IS NOT ?
+                """,
+                (_timestamp(_now()), self.key, self.keep_head),
+            )
+            return None
+
+        active = connection.execute(
+            "SELECT fingerprint FROM alert WHERE key = ? AND resolved_at IS NULL",
+            (self.key,),
+        ).fetchone()
+        if active is not None and active["fingerprint"] == self.fingerprint:
+            return None
+        moment = _timestamp(_now())
+        if active is not None:
+            connection.execute(
+                "UPDATE alert SET resolved_at = ? WHERE key = ? AND resolved_at IS NULL",
+                (moment, self.key),
+            )
+        if (
+            self.once
+            and connection.execute(
+                "SELECT 1 FROM alert WHERE key = ? AND fingerprint = ?",
+                (self.key, self.fingerprint),
+            ).fetchone()
+            is not None
+        ):
+            return None
+        cursor = connection.execute(
+            """
+            INSERT INTO alert(key, fingerprint, message, url, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (self.key, self.fingerprint, self.message, self.url, moment),
+        )
+        return {
+            "id": cursor.lastrowid,
+            "key": self.key,
+            "message": self.message,
+            "url": self.url,
+            "created_at": moment,
+            "resolved_at": None,
+        }
+
+
 class AlertStore:
     """Store active conditions and their history in the worker state directory."""
 
@@ -174,57 +234,16 @@ class AlertStore:
 
     def record(self, key: str, message: str, *, url: str | None = None) -> dict | None:
         """Record one active condition and deliver its popup after commit."""
-        alert = self._record(key, message, url)
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            alert = _Change(key, message, url).apply(connection)
         if alert is not None and self.desktop:
             alert["desktop_delivered"] = _notify_desktop(message)
         return alert
 
-    def _record(self, key, message, url, *, fingerprint="", once=False):
-        with closing(self._connect()) as connection, connection:
-            connection.execute("BEGIN IMMEDIATE")
-            active = connection.execute(
-                "SELECT fingerprint FROM alert WHERE key = ? AND resolved_at IS NULL",
-                (key,),
-            ).fetchone()
-            if active is not None and active["fingerprint"] == fingerprint:
-                return None
-            moment = _timestamp(_now())
-            if active is not None:
-                connection.execute(
-                    "UPDATE alert SET resolved_at = ? WHERE key = ? AND resolved_at IS NULL",
-                    (moment, key),
-                )
-            if (
-                once
-                and connection.execute(
-                    "SELECT 1 FROM alert WHERE key = ? AND fingerprint = ?",
-                    (key, fingerprint),
-                ).fetchone()
-                is not None
-            ):
-                return None
-            cursor = connection.execute(
-                """
-                INSERT INTO alert(key, fingerprint, message, url, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (key, fingerprint, message, url, moment),
-            )
-            return {
-                "id": cursor.lastrowid,
-                "key": key,
-                "message": message,
-                "url": url,
-                "created_at": moment,
-                "resolved_at": None,
-            }
-
     def resolve(self, key: str):
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "UPDATE alert SET resolved_at = ? WHERE key = ? AND resolved_at IS NULL",
-                (_timestamp(_now()), key),
-            )
+            _Change(key).apply(connection)
 
     def list(self, active_only: bool = False) -> list[dict]:
         query = "SELECT id, key, message, url, created_at, resolved_at FROM alert"
@@ -258,22 +277,28 @@ class AlertStore:
                 pending.setdefault(key, []).append(row["id"])
             return _Cycle(None, set(), pending, 0)
 
-    def _checkpoint(self, prefix, cycle):
+    def _save_page(self, prefix, cycle, changes):
+        alerts = []
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "INSERT OR REPLACE INTO monitor_progress(account, cursor, cursors, pending, checked)"
-                " VALUES (?, ?, ?, ?, ?)",
-                (
-                    prefix,
-                    cycle.cursor,
-                    json.dumps(sorted(cycle.cursors)),
-                    json.dumps(cycle.pending),
-                    cycle.checked,
-                ),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            for change in changes:
+                alert = change.apply(connection)
+                if alert is not None:
+                    alerts.append(alert)
+            if cycle.cursor is not None:
+                connection.execute(
+                    "INSERT OR REPLACE INTO monitor_progress(account, cursor, cursors, pending, checked)"
+                    " VALUES (?, ?, ?, ?, ?)",
+                    (
+                        prefix,
+                        cycle.cursor,
+                        json.dumps(sorted(cycle.cursors)),
+                        json.dumps(cycle.pending),
+                        cycle.checked,
+                    ),
+                )
+                return alerts
 
-    def _finish_cycle(self, prefix, cycle):
-        with closing(self._connect()) as connection, connection:
             if cycle.pending:
                 moment = _timestamp(_now())
                 connection.executemany(
@@ -287,6 +312,7 @@ class AlertStore:
             connection.execute(
                 "DELETE FROM monitor_progress WHERE account = ?", (prefix,)
             )
+        return alerts
 
     def _monitor_health(self, failed):
         key = "monitor:github.com:unavailable"
@@ -555,26 +581,24 @@ def _ci_status(pr):
     return head, state
 
 
-def _update_pr(store, client, pr, key, label, url, since, discussion_budget):
-    new, errors = [], []
+def _plan_pr(client, pr, key, label, url, since, discussion_budget):
+    changes, errors = [], []
 
     def update(kind, message, *, target=url, fingerprint="", once=False):
         alert_key = f"{key}:{kind}"
         if message is None:
-            store.resolve(alert_key)
-            return
-        alert = store._record(
-            alert_key, f"{label}. {message}", target, fingerprint=fingerprint, once=once
-        )
-        if alert is not None:
-            new.append(alert)
+            changes.append(_Change(alert_key))
+        else:
+            changes.append(
+                _Change(alert_key, f"{label}. {message}", target, fingerprint, once)
+            )
 
     if pr.get("isDraft") is True:
         for kind in ("changes", "conflict", "ci", "discussion"):
             update(kind, None)
-        return new, errors
+        return changes, errors
     if pr.get("isDraft") is not False:
-        return new, [f"{label}. GitHub did not return the draft state."]
+        return changes, [f"{label}. GitHub did not return the draft state."]
 
     decision, mergeable = pr.get("reviewDecision"), pr.get("mergeable")
     if decision == "CHANGES_REQUESTED":
@@ -606,14 +630,7 @@ def _update_pr(store, client, pr, key, label, url, since, discussion_budget):
             update("ci", None)
         else:
             # A rerun can pass through pending without changing the underlying failure.
-            with closing(store._connect()) as connection, connection:
-                connection.execute(
-                    """
-                    UPDATE alert SET resolved_at = ?
-                    WHERE key = ? AND resolved_at IS NULL AND fingerprint <> ?
-                    """,
-                    (_timestamp(_now()), f"{key}:ci", head),
-                )
+            changes.append(_Change(f"{key}:ci", keep_head=head))
 
     try:
         latest = _latest_discussion(client, pr, since, discussion_budget)
@@ -622,7 +639,7 @@ def _update_pr(store, client, pr, key, label, url, since, discussion_budget):
     else:
         message = "Review a recent maintainer comment." if latest else None
         update("discussion", message, fingerprint=latest or "", once=True)
-    return new, errors
+    return changes, errors
 
 
 def _result():
@@ -668,7 +685,8 @@ def _monitor(store, client, max_pages):
                 )
         except _InvalidCursor as error:
             cycle.pending = None
-            store._finish_cycle(prefix, cycle)
+            cycle.cursor = None
+            store._save_page(prefix, cycle, [])
             result["errors"].append(
                 f"{error} The next run starts a new inventory cycle."
             )
@@ -677,6 +695,8 @@ def _monitor(store, client, max_pages):
             result["errors"].append(str(error))
             read_failed = True
             break
+        # Finish all discussion requests before taking the worker database write lock.
+        changes = []
         for pr in nodes:
             try:
                 repo, number = _pull_request(pr)
@@ -692,8 +712,7 @@ def _monitor(store, client, max_pages):
             checked.add(key)
             cycle.checked += 1
             url = f"https://github.com/{repo}/pull/{number}"
-            alerts, errors = _update_pr(
-                store,
+            planned, errors = _plan_pr(
                 client,
                 pr,
                 key,
@@ -702,15 +721,15 @@ def _monitor(store, client, max_pages):
                 since,
                 discussion_budget,
             )
-            result["alerts"].extend(alerts)
+            changes.extend(planned)
             result["errors"].extend(errors)
+        cycle.cursor = after
+        if after is not None:
+            cycle.cursors.add(after)
+        result["alerts"].extend(store._save_page(prefix, cycle, changes))
         if after is None:
             result["complete"] = True
-            store._finish_cycle(prefix, cycle)
             break
-        cycle.cursor = after
-        cycle.cursors.add(after)
-        store._checkpoint(prefix, cycle)
     result["checked"] = len(checked)
     result["cycle_checked"] = cycle.checked
     return result, read_failed and not checked
