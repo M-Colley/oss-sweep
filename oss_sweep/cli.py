@@ -974,6 +974,11 @@ def _parser():
     configure.add_argument("--input-rate")
     configure.add_argument("--output-rate")
     commands.add_parser("doctor", help="Check setup and show the next step; uses no inference")
+    pr_limit = commands.add_parser("pr-limit", help="Check an author's GitHub pull request limit")
+    pr_limit.add_argument("repo", metavar="OWNER/REPO")
+    pr_limit.add_argument("--author", required=True, help="GitHub login to count")
+    pr_limit.add_argument("--limit", required=True, type=int, help="Maximum pull requests in the selected window")
+    pr_limit.add_argument("--since", help="Inclusive UTC start date or timestamp (default: current UTC day)")
     discover = commands.add_parser("discover", help="Find a bounded set of public GitHub repositories")
     discovery_source = discover.add_mutually_exclusive_group(required=True)
     discovery_source.add_argument("--query", help="GitHub repository search query")
@@ -1122,6 +1127,30 @@ def main(argv=None, *, managed_launcher=None):
             return _queue_command(args, state)
         if args.command == "repos":
             return _repos_command(args)
+        if args.command == "pr-limit":
+            if args.limit < 1:
+                raise ValueError("--limit must be positive")
+            now = datetime.now(timezone.utc)
+            client = GitHubClient()
+            if args.since is None:
+                today = now.date()
+                opened = client.count_pull_requests(args.repo, args.author, today)
+                if datetime.now(timezone.utc).date() != today:
+                    raise ValueError("The UTC date changed during the limit check. Run it again.")
+                window = {"utc_date": today.isoformat()}
+            else:
+                since = args.since
+                if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", since):
+                    since += "T00:00:00Z"
+                elif since.endswith("+00:00"):
+                    since = since[:-6] + "Z"
+                through = now.isoformat(timespec="seconds").replace("+00:00", "Z")
+                opened = client.count_pull_requests_since(args.repo, args.author, since, through)
+                window = {"since": since, "through": through}
+            remaining = max(0, args.limit - opened)
+            _emit({"status": "pr_limit_checked", "repository": args.repo, "author": args.author,
+                   **window, "opened": opened, "limit": args.limit, "remaining": remaining})
+            return 0 if remaining else 1
         if args.command == "discover":
             client = GitHubClient()
             if args.starred_by is not None:
@@ -1183,7 +1212,10 @@ def main(argv=None, *, managed_launcher=None):
         message = (f"Configuration already exists at {config_path}. Check setup with: python -m oss_sweep doctor"
                    if isinstance(error, FileExistsError) else str(error))
         event = {"status": "error", "error": message}
-        if not config_path.is_file() and args.command not in ("managed", "demo", "skill", "monitor", "alerts", "fleet", "gate", "bundle", "discover", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
+        if args.command == "pr-limit":
+            event["next_command"] = ("Retry the GitHub limit check before opening a pull request."
+                                     if isinstance(error, GitHubError) else "python -m oss_sweep pr-limit --help")
+        elif not config_path.is_file() and args.command not in ("managed", "demo", "skill", "monitor", "alerts", "fleet", "gate", "bundle", "discover", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
             event["next_command"] = "python -m oss_sweep init"
         elif isinstance(error, FileNotFoundError):
             event["error"] = f"File not found: {error.filename}. Use the task or result path printed by the previous command."

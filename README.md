@@ -126,6 +126,17 @@ python -m oss_sweep discover --starred-by USER --limit 100 --group starred
 
 Starred discovery lists active public repositories in reverse order of when the user starred them and skips forks. When a limit stops the listing, resume with the reported `--start-page` and `--start-offset` for the same user. Star changes can shift those positions between runs. Saving adds memberships to the group. Use a separate `--repos-file` or save to `--out` for additional batches once a registry reaches its 1,000-repository capacity. Check licenses, contribution policies and any maintainer opt-outs before selecting issues.
 
+## Check a pull request limit
+
+```powershell
+python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 5 --json
+python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 10 --since 2026-12-01T18:00:00Z --json
+```
+
+The command reads the repository's pull requests in creation order and counts drafts, closed PRs and merged PRs from the requested author. The default window is the current UTC date. Pass `--since YYYY-MM-DD` to count from that date's UTC midnight, or supply a timestamp with seconds and a `Z` or `+00:00` suffix. The selected start and the check's UTC start time are inclusive. When both a daily and a campaign cap apply, run both checks.
+
+The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots.
+
 ## Scan issues and prepare fixes
 
 Inventory a repository's issues, then prepare a bounded batch for a configured worker:
