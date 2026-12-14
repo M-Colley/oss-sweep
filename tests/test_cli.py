@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
@@ -128,6 +129,18 @@ class CLITests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertEqual(result["error"], "Page limit reached")
         self.assertNotIn("remaining", result)
+
+    @unittest.skipUnless(os.name == "nt", "Windows rename never replaces an existing file")
+    def test_init_without_hard_links_keeps_the_first_policy(self):
+        self.config = self.root / "new-policy.toml"
+        with patch.object(os, "link", side_effect=OSError("hard links unavailable")):
+            code, result = self.invoke("init")
+            self.assertEqual(code, 0, result)
+            original = self.config.read_bytes()
+            with self.assertRaises(FileExistsError):
+                cli._atomic_write(self.config, "replacement", overwrite=False)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".oss-sweep-*")), [])
 
     def test_init_is_atomic_and_refuses_to_overwrite_policy(self):
         original = self.config.read_bytes()

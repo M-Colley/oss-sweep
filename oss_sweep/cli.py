@@ -67,6 +67,9 @@ def _atomic_write(path, text, overwrite=True):
             os.fsync(handle.fileno())
         if overwrite:
             os.replace(temporary, path)
+        elif os.name == "nt":
+            # Windows rename refuses existing destinations, including on exFAT.
+            os.rename(temporary, path)
         else:
             # A hard link atomically creates a destination without overwriting it.
             os.link(temporary, path)
