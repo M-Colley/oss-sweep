@@ -19,6 +19,38 @@ cd oss-sweep
 
 The same repository supplies Codex, Claude Code and Antigravity. Their installers use the same skill and PR guidance.
 
+## Opt into automatic updates
+
+Run the installer from a trusted OSS Sweep checkout or package. Choose a new private directory outside your checkout and working data. This example creates a sibling directory called `oss-sweep-managed`. The initial installation needs GitHub access.
+
+```sh
+python -m oss_sweep managed install ../oss-sweep-managed
+python -I ../oss-sweep-managed/oss-sweep.py updates status
+python -I ../oss-sweep-managed/oss-sweep.py demo
+```
+
+Use the printed launcher path with `python -I` for future commands, including scheduled `supervise` or `monitor` runs. Keep your working directory and global `--config` and `--state-dir` options unchanged to reuse existing data. Ordinary `python -m oss_sweep` and `oss-sweep` commands retain their installed version and make no update checks.
+
+The launcher checks for updates on the first eligible invocation every 24 hours. It accepts a newer descendant of the installed version when the official GitHub repository's latest main push passed CI and still matches main. It verifies archive contents against Git blob hashes, tests CLI startup in an isolated interpreter, and switches the active version atomically. This trusts the upstream maintainers, GitHub and their CI workflow. Keep the installation writable only by its owner.
+
+If an automatic check fails, the launcher runs the last verified version and records the failure in `updates status`. A changed local snapshot fails its integrity check. Use `updates rollback` to restore the previous intact version or install into a new directory.
+
+| Launcher arguments | Effect |
+| --- | --- |
+| `updates status` | Show the active and previous revisions, last check time in Unix seconds, failure flag and update policy. |
+| `updates refresh` | Check now, even when automatic checks are disabled. |
+| `updates disable` or `updates enable` | Change the automatic check policy. |
+| `updates rollback` | Restore the prior snapshot and disable automatic checks until re-enabled. |
+| `--no-update COMMAND` | Skip the update check for one invocation. The requested command can still use the network. |
+
+The launcher retains earlier snapshots so running jobs can finish. To reclaim space, stop all users of the installation and remove obsolete version directories after checking the active and previous IDs. Rollback changes the code selection only. Back up worker data before upgrades that change storage formats.
+
+To route a new agent skill through the managed CLI, run `python -I ../oss-sweep-managed/oss-sweep.py skill install` from the trusted workspace. The copied skill instructions and the small launcher stay at their installed versions. Existing skills, developer checkouts, configurations and schedules remain untouched. See [monitor setup](ALERTS.md) for Windows scheduling.
+
+## Help a project with no active maintainer
+
+Use the [90-day stewardship pilot](STEWARDSHIP.md) to confirm downstream demand, find two volunteers, evaluate maintained alternatives and plan a release or migration. Keep submissions to inactive projects paused while their status is unclear.
+
 ## Run a multi-PC pilot
 
 Follow [the fleet guide](FLEET.md) to split a GitHub inventory across PCs, reproduce one problem, request a fresh review and check Linux and Windows evidence. Start with a small offline rehearsal from this checkout. The fixture uses local Git commits, simulated model calls and synthetic test evidence.

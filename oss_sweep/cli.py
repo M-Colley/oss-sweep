@@ -333,7 +333,7 @@ def _repo_store(args):
     return RepositoryStore(path.resolve())
 
 
-def _skill_command(args):
+def _skill_command(args, managed_launcher=None):
     from .skill_install import install_skill
     checkout = Path(__file__).resolve().parent.parent
     project_root = checkout if (checkout / "pyproject.toml").is_file() and (checkout / "oss_sweep" / "__main__.py").is_file() else None
@@ -357,8 +357,10 @@ def _skill_command(args):
             event["next_command"] = "python -m oss_sweep skill install" + (" --agent " + args.agent if args.agent != "codex" else "")
         _emit(event)
         return 0
+    workspace = args.workspace.expanduser().resolve() if args.workspace else None
     result = install_skill(source, destination, project_root=project_root,
-                           workspace=args.workspace.expanduser().resolve() if args.workspace else None)
+                           workspace=workspace or (Path.cwd() if managed_launcher else None),
+                           managed_launcher=managed_launcher)
     _emit({**result, "status": "skill_installed", "agent": args.agent,
            "invocation": "$oss-sweep" if args.agent == "codex" else "/oss-sweep",
            "note": "The skill uses the host agent by default; provider workers remain an explicit alternative."})
@@ -848,6 +850,11 @@ def _parser():
     parser.add_argument("--repos-file", type=Path, help="Shareable repository registry (default: beside the configuration)")
     parser.add_argument("--json", action="store_true", help="Print structured JSON for scripts")
     commands = parser.add_subparsers(dest="command", required=True)
+    managed = commands.add_parser("managed", help="Install a separate, self-updating launcher")
+    install = managed.add_subparsers(dest="action", required=True).add_parser(
+        "install", help="Fetch verified upstream source into a new private directory")
+    install.add_argument("root", type=Path)
+    install.add_argument("--gh", type=Path, help="GitHub CLI executable for scheduled monitoring")
     add_supervisor_parser(commands)
     add_bundle_parser(commands)
     gate.add_gate_parser(commands)
@@ -981,7 +988,7 @@ def _parser():
     return parser
 
 
-def main(argv=None):
+def main(argv=None, *, managed_launcher=None):
     if sys.version_info < (3, 13):
         print("OSS Sweep requires Python 3.13 or newer. Select a supported interpreter or activate its virtual environment, then retry.", file=sys.stderr)
         return 2
@@ -994,6 +1001,10 @@ def main(argv=None):
     config_path, state = args.config.resolve(), args.state_dir.resolve()
     output_token = _JSON_OUTPUT.set(args.json)
     try:
+        if args.command == "managed":
+            from .managed import install
+            _emit(install(args.root, args.gh))
+            return 0
         if args.command == "init":
             path = _atomic_write(config_path, _initial_config(args), overwrite=False)
             _emit({"status": "initialized", "config": str(path), "provider": args.provider,
@@ -1014,7 +1025,7 @@ def main(argv=None):
         if args.command == "demo":
             return _demo(state)
         if args.command == "skill":
-            return _skill_command(args)
+            return _skill_command(args, managed_launcher)
         if args.command == "doctor":
             result = diagnose(config_path, state)
             _emit(result)
@@ -1078,7 +1089,7 @@ def main(argv=None):
         message = (f"Configuration already exists at {config_path}. Check setup with: python -m oss_sweep doctor"
                    if isinstance(error, FileExistsError) else str(error))
         event = {"status": "error", "error": message}
-        if not config_path.is_file() and args.command not in ("demo", "skill", "monitor", "alerts", "fleet", "gate", "bundle", "discover", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
+        if not config_path.is_file() and args.command not in ("managed", "demo", "skill", "monitor", "alerts", "fleet", "gate", "bundle", "discover", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
             event["next_command"] = "python -m oss_sweep init"
         elif isinstance(error, FileNotFoundError):
             event["error"] = f"File not found: {error.filename}. Use the task or result path printed by the previous command."

@@ -42,3 +42,16 @@ Enable-ScheduledTask -TaskName $name
 ```
 
 Use `-Update` with your selected arguments to replace the installed copy and schedule after a code change. To remove the task, run `Unregister-ScheduledTask -TaskName $name`. Local data remains available. [Worker scheduling on Linux and Windows](RECOVERY.md) uses separate tasks.
+
+### Follow tested updates
+
+Add `-AutoUpdate` to install the managed launcher. This trusts future code from the official repository that passes main branch CI. The first installation needs a working connection to GitHub. Each scheduled run starts the launcher. It checks for a tested revision once per 24 hours and keeps the previous version on a network or verification failure. The existing inbox and alert database keep their paths. A pinned installation remains available if you previously generated `monitor.pyz`.
+
+```powershell
+.\scripts\install-monitor.ps1 -Update -AutoUpdate -Hours 2 -MaxPages 200 -Inbox C:\path\PR-Inbox.html
+$launcher = "$env:LOCALAPPDATA\OSS Sweep\managed\oss-sweep.py"
+python -I $launcher updates status
+python -I $launcher --state-dir "$env:LOCALAPPDATA\OSS Sweep\monitor" alerts
+```
+
+Use `updates disable` to keep running the current revision. Use `updates rollback` to return to a previous managed revision after an upgrade and suspend checks. Use `updates enable` to resume. Reinstalling the task resets its start time and replaces its actions. Pass the same inbox path and timing options when changing installation modes.
