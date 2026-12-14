@@ -65,6 +65,17 @@ python -m unittest discover -s tests -p test_gate.py -v
 - `gate enroll`, `gate reserve` and `gate pause` manage one coordinator's local submission ledger. Enrollment defaults to one reservation per project per UTC day, with a maximum of ten. A separate authorized publisher submits the PR.
 - [`monitor --desktop --inbox PR-Inbox.html`](ALERTS.md) reads your authored GitHub PRs and saves a searchable intervention list.
 
+## Triage failing checks on a pull request
+
+`ci-triage` compares the failing checks on a pull request with the same checks on recent base branch commits. It also tests whether line annotations fall on lines the pull request added. It uses GET requests through `gh api` and changes nothing.
+
+```sh
+python -m oss_sweep ci-triage OWNER/REPO#123
+python -m oss_sweep --json ci-triage https://github.com/OWNER/REPO/pull/123
+```
+
+Each failing check gets one verdict, such as `added_lines`, `also_fails_on_base` or `no_baseline`. A verdict guides the next inspection and does not prove the cause of a failure. See the [workflow notes](skills/oss-sweep/references/workflows.md#triage-failing-checks-on-a-pull-request).
+
 ## Use it as an agent skill
 
 Install the included workflow for Codex:

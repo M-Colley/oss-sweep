@@ -326,6 +326,37 @@ def _pr_feedback(data):
     return lines
 
 
+_CI_LEGEND = ("Verdicts: added_lines = warning or failure annotation on a line the PR added; "
+              "also_fails_on_base = also fails on the base branch; compare details before dismissing; "
+              "unchanged_lines_only = only warnings on lines the PR did not add; "
+              "only_on_pr = passes on the base branch; "
+              "workflow_fails_on_base = a check of the same workflow fails on the base branch; compare details before dismissing; "
+              "no_baseline = no basis for comparison.")
+
+
+def _ci_triage_lines(data):
+    lines = []
+    for report in data.get("reports", []):
+        if "error" in report:
+            lines.append(_text(report.get("pr")) + ": error: " + _text(report["error"]))
+            continue
+        base = report.get("base", {})
+        lines.append(f"{_text(report.get('pr'))} (head {_text(report.get('head'))[:7]}, base {_text(base.get('ref'))}@{_text(base.get('sha'))[:7]}, "
+                     f"{_text(report.get('pending'))} pending)")
+        for item in report.get("failing", []):
+            counts = item.get("annotations", {})
+            note = " possibly truncated" if item.get("possibly_truncated") else ""
+            matched = f" ({_text(item['base_match'])} @{_text(item.get('base_commit'))[:7]})" if item.get("base_match") else ""
+            lines.append("  " + _text(item.get("verdict")) + " | " + _text(item.get("name")) + " | base: " + _text(item.get("base_conclusion")) + matched
+                         + " | annotations: " + (", ".join(f"{key} {_text(counts[key])}" for key in ("added", "unchanged", "outside", "unknown", "generic", "notice")
+                                                       if counts.get(key)) or "none") + note)
+        if not report.get("failing"):
+            lines.append("  No failing checks.")
+        lines += ["  Warning: " + _text(warning) for warning in report.get("warnings", [])]
+    lines.append(_CI_LEGEND)
+    return lines
+
+
 def render(data: dict) -> str:
     """Render concise status messages without credentials, source dumps, or ANSI."""
     if not isinstance(data, dict):
@@ -347,6 +378,8 @@ def render(data: dict) -> str:
         lines.extend(_text(error) for error in data.get("errors", []))
     elif status == "pr_feedback_checked":
         lines = _pr_feedback(data)
+    elif status == "ci_triage":
+        lines = _ci_triage_lines(data)
     elif status == "skill_installed":
         lines = ["OSS Sweep skill installed for " + _text(data.get("agent", "your agent")) + "."]
         lines += _path(data, "destination", "Skill folder") + _path(data, "workspace", "Shared workspace")

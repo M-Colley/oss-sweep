@@ -1,0 +1,392 @@
+"""Read-only classification of failing pull request checks against the base branch."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from urllib.parse import urlencode
+
+from .github import GitHubError, validate_repo
+
+MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+MAX_MESSAGE = 200
+MAX_EXAMPLES = 5
+FILE_PAGES = 30
+CHECK_PAGES = 10
+ANNOTATION_PAGES = 10
+PER_PAGE = 100
+TRUNCATION_LEVEL_LIMIT = 10
+FAILING_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
+FAILING_STATES = frozenset({"failure", "error"})
+BASE_COMMITS = 5
+VERDICTS = ("added_lines", "also_fails_on_base", "unchanged_lines_only", "only_on_pr", "workflow_fails_on_base", "no_baseline")
+CLASSES = ("added", "unchanged", "outside", "unknown", "generic", "notice")
+GENERIC_PATHS = frozenset({"", ".github"})
+
+_ANSI = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-_]")
+_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_SHA = re.compile(r"[0-9a-fA-F]{40}")
+_REPO = r"([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100})"
+_SHORT = re.compile(_REPO + r"#([0-9]{1,10})")
+_URL = re.compile(r"https://github\.com/" + _REPO + r"/pull/([0-9]{1,10})/?")
+
+
+def sanitize(value, limit=MAX_MESSAGE):
+    """Strip ANSI escapes and control characters, collapse spaces and cap the length."""
+    if not isinstance(value, str):
+        return ""
+    text = _ANSI.sub("", value)
+    text = "".join(" " if char.isspace() else char for char in text
+                   if char.isspace() or not unicodedata.category(char).startswith("C"))
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def parse_pr_reference(reference):
+    """Return (owner/repo, number) for OWNER/REPO#N or a github.com pull request URL."""
+    text = reference.strip() if isinstance(reference, str) else ""
+    match = _SHORT.fullmatch(text) or _URL.fullmatch(text)
+    if not match:
+        raise ValueError(
+            f"Not a pull request reference: {sanitize(str(reference), 80)!r}. "
+            "Use OWNER/REPO#N or https://github.com/OWNER/REPO/pull/N."
+        )
+    repo, number = validate_repo(match.group(1)), int(match.group(2))
+    if number < 1:
+        raise ValueError("The pull request number must be positive.")
+    return repo, number
+
+
+def added_lines(patch):
+    """Return the set of new-file line numbers added by a unified diff patch."""
+    added, line_no = set(), None
+    for line in patch.split("\n"):
+        header = _HUNK.match(line)
+        if header:
+            line_no = int(header.group(1))
+        elif line_no is None or line.startswith("\\"):
+            continue
+        elif line.startswith("+"):
+            added.add(line_no)
+            line_no += 1
+        elif not line.startswith("-"):
+            line_no += 1
+    return added
+
+
+def gh_fetch(path, params):
+    """GET one GitHub API path with the active github.com gh credential."""
+    query = urlencode(params)
+    command = ["gh", "api", "--hostname", "github.com", path + ("?" + query if query else "")]
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            env={**os.environ, "GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat"},
+        )
+    except FileNotFoundError:
+        raise GitHubError("Install GitHub CLI and sign in to github.com with gh auth login.") from None
+    except subprocess.TimeoutExpired:
+        raise GitHubError("A GitHub request timed out. Retry the command.") from None
+    except OSError:
+        raise GitHubError("GitHub CLI could not start.") from None
+    if len(result.stdout) > MAX_OUTPUT_BYTES:
+        raise GitHubError("GitHub returned an oversized response.")
+    if result.returncode:
+        stderr = (result.stderr or b"")[:4096].decode("utf-8", "replace")
+        if re.search(r"\bHTTP 404\b", stderr):
+            raise GitHubError(f"GitHub returned 404 for {sanitize(path, 120)}. Check the reference and your access to the repository.")
+        if re.search(r"\bHTTP (401|403)\b|auth|rate limit", stderr, re.IGNORECASE):
+            raise GitHubError("GitHub refused the request. Run gh auth status --hostname github.com, or wait for the rate limit to reset.")
+        raise GitHubError("GitHub CLI could not read check data. Check gh auth status and GitHub availability.")
+    try:
+        return json.loads(result.stdout)
+    except (ValueError, UnicodeError, RecursionError):
+        raise GitHubError("GitHub returned malformed JSON.") from None
+
+
+def _pages(fetch, path, params, key, max_pages, warnings):
+    """Collect list items across pages. Stop at a short page or at the page cap."""
+    items = []
+    for page in range(1, max_pages + 1):
+        data = fetch(path, {**params, "per_page": PER_PAGE, "page": page})
+        batch = data.get(key) if isinstance(data, dict) and key else data
+        if not isinstance(batch, list):
+            raise GitHubError(f"GitHub returned an unexpected response for {sanitize(path, 120)}.")
+        batch = [item for item in batch if isinstance(item, dict)]
+        items.extend(batch)
+        if len(batch) < PER_PAGE:
+            return items
+    warnings.append(f"Stopped after {max_pages} pages of {sanitize(path, 120)}; later items were not read.")
+    return items
+
+
+def _diff(fetch, repo, number, warnings):
+    changed, unknown = {}, set()
+    for entry in _pages(fetch, f"repos/{repo}/pulls/{number}/files", {}, None, FILE_PAGES, warnings):
+        name = entry.get("filename")
+        if not isinstance(name, str):
+            continue
+        patch = entry.get("patch")
+        if isinstance(patch, str) and patch:
+            changed[name] = added_lines(patch)
+        else:
+            unknown.add(name)
+    return changed, unknown
+
+
+def _is_failing_run(run):
+    conclusion = run.get("conclusion")
+    return (
+        run.get("status") == "completed"
+        and isinstance(conclusion, str)
+        and conclusion in FAILING_CONCLUSIONS
+    )
+
+
+def classify_annotation(annotation, changed, unknown):
+    """Return added, unchanged, outside, unknown, generic or notice for one annotation.
+
+    Generic (job-level) and notice annotations are counted but are never evidence.
+    """
+    if annotation.get("annotation_level") == "notice":
+        return "notice"
+    path = annotation.get("path")
+    if not isinstance(path, str) or path in GENERIC_PATHS:
+        return "generic"
+    if path in unknown:
+        return "unknown"
+    if path not in changed:
+        return "outside"
+    start, end = annotation.get("start_line"), annotation.get("end_line")
+    start = start if type(start) is int and start > 0 else end
+    end = end if type(end) is int and end > 0 else start
+    if type(start) is not int or start < 1:
+        return "unknown"
+    if end < start:
+        start, end = end, start
+    return "added" if any(start <= line <= end for line in changed[path]) else "unchanged"
+
+
+def _possibly_truncated(run, annotations):
+    app = run.get("app")
+    if not isinstance(app, dict) or app.get("slug") != "github-actions":
+        return False
+    return any(
+        sum(1 for item in annotations if item.get("annotation_level") == level) >= TRUNCATION_LEVEL_LIMIT
+        for level in ("warning", "failure")
+    )
+
+
+def _verdict(counts, evidence, truncated, match, conclusion, failing):
+    """First match wins. evidence lists (class, level) of non-generic warning or failure annotations."""
+    if counts["added"]:
+        return "added_lines"
+    if match in ("exact", "matrix_variant") and failing:
+        return "also_fails_on_base"
+    if (evidence and not truncated and all(level == "warning" and cls in ("unchanged", "outside") for cls, level in evidence)
+            and any(cls == "unchanged" for cls, _ in evidence)):
+        return "unchanged_lines_only"
+    if match in ("exact", "matrix_variant") and conclusion == "success":
+        return "only_on_pr"
+    if match == "workflow" and failing:
+        return "workflow_fails_on_base"
+    return "no_baseline"
+
+
+def _examples(annotations, changed, unknown):
+    examples = []
+    for item in annotations:
+        if len(examples) == MAX_EXAMPLES:
+            break
+        if classify_annotation(item, changed, unknown) == "added":
+            line = item.get("start_line") if type(item.get("start_line")) is int else item.get("end_line")
+            examples.append({
+                "path": sanitize(item.get("path"), MAX_MESSAGE),
+                "line": line if type(line) is int else None,
+                "message": sanitize(item.get("message")),
+            })
+    return examples
+
+
+_GROUP = re.compile(r" \([^()]*\)$")
+
+
+def _stem(name):
+    return _GROUP.sub("", name, count=1)
+
+
+def _workflow(name):
+    return name.split(" / ", 1)[0] if " / " in name else None
+
+
+def _pick(conclusions, failing):
+    """Failure wins when several base results share a stem."""
+    for conclusion in conclusions:
+        if conclusion in failing:
+            return conclusion
+    return conclusions[0]
+
+
+def _match_run(name, results):
+    """Return (match level, conclusion) among completed base results of one commit, or None."""
+    if name in results:
+        return "exact", _pick(results[name], FAILING_CONCLUSIONS)
+    stem = _stem(name)
+    variants = [c for other, found in results.items() if _stem(other) == stem for c in found]
+    if variants:
+        return "matrix_variant", _pick(variants, FAILING_CONCLUSIONS)
+    workflow = _workflow(name)
+    if workflow is not None:
+        related = [c for other, found in results.items() if _workflow(other) == workflow for c in found]
+        if related:
+            return "workflow", _pick(related, FAILING_CONCLUSIONS)
+    return None
+
+
+def _completed(items, name_key, value_key, values=None):
+    results = {}
+    for item in items:
+        name, value = item.get(name_key), item.get(value_key)
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        if values is None:
+            done = item.get("status") == "completed" and (value == "success" or value in FAILING_CONCLUSIONS)
+        else:
+            done = value in values
+        if done:
+            results.setdefault(name, []).append(value)
+    return results
+
+
+def _base_lookup(fetch, repo, base_ref, run_names, contexts, warnings):
+    """Walk the latest base commits. Return (tip sha, run results, status results).
+
+    Each result maps a name to (match, conclusion, commit sha). An exact or matrix
+    variant match ends the walk for that check. A workflow match is a fallback
+    while older commits are read.
+    """
+    commits = fetch(f"repos/{repo}/commits", {"sha": base_ref, "per_page": BASE_COMMITS})
+    if not isinstance(commits, list):
+        raise GitHubError(f"GitHub returned an unexpected commit list for {repo}.")
+    shas = [c["sha"] for c in commits if isinstance(c, dict) and isinstance(c.get("sha"), str)
+            and _SHA.fullmatch(c["sha"])][:BASE_COMMITS]
+    run_found, status_found = {}, {}
+    for sha in shas:
+        todo_runs = [n for n in run_names if run_found.get(n, (None,))[0] not in ("exact", "matrix_variant")]
+        todo_status = [c for c in contexts if c not in status_found]
+        if not todo_runs and not todo_status:
+            break
+        if todo_runs:
+            runs = _pages(fetch, f"repos/{repo}/commits/{sha}/check-runs", {"filter": "latest"}, "check_runs", CHECK_PAGES, warnings)
+            results = _completed(runs, "name", "conclusion")
+            for name in todo_runs:
+                found = _match_run(name, results)
+                if found and (name not in run_found or found[0] != "workflow"):
+                    run_found[name] = (found[0], found[1], sha)
+        if todo_status:
+            statuses = _pages(fetch, f"repos/{repo}/commits/{sha}/status", {}, "statuses", CHECK_PAGES, warnings)
+            results = _completed(statuses, "context", "state", ("success", "failure", "error"))
+            for context in todo_status:
+                if context in results:
+                    status_found[context] = ("exact", _pick(results[context], FAILING_STATES), sha)
+    return (shas[0] if shas else None), run_found, status_found
+
+
+def triage_pr(repo, number, fetch):
+    """Classify every failing check of one pull request."""
+    warnings = []
+    pr = fetch(f"repos/{repo}/pulls/{number}", {})
+    head_metadata = pr.get("head") if isinstance(pr, dict) else None
+    base_metadata = pr.get("base") if isinstance(pr, dict) else None
+    head = head_metadata.get("sha") if isinstance(head_metadata, dict) else None
+    base_ref = base_metadata.get("ref") if isinstance(base_metadata, dict) else None
+    if not isinstance(head, str) or not _SHA.fullmatch(head) or not isinstance(base_ref, str) or not base_ref:
+        raise GitHubError(f"GitHub returned an unexpected pull request for {repo}#{number}.")
+    changed, unknown = _diff(fetch, repo, number, warnings)
+    head_path = f"repos/{repo}/commits/{head}"
+    head_runs = _pages(fetch, head_path + "/check-runs", {"filter": "latest"}, "check_runs", CHECK_PAGES, warnings)
+    head_statuses = _pages(fetch, head_path + "/status", {}, "statuses", CHECK_PAGES, warnings)
+    failing_runs = [run for run in head_runs if _is_failing_run(run) and isinstance(run.get("name"), str)]
+    failing_statuses = [
+        item for item in head_statuses
+        if isinstance(item.get("state"), str) and item["state"] in FAILING_STATES and isinstance(item.get("context"), str)
+    ]
+    base_sha, run_base, status_base = _base_lookup(
+        fetch, repo, base_ref, [run["name"] for run in failing_runs], [item["context"] for item in failing_statuses], warnings)
+    failing = []
+    for run in failing_runs:
+        annotations = []
+        if type(run.get("id")) is int:
+            annotations = _pages(fetch, f"repos/{repo}/check-runs/{run['id']}/annotations", {}, None, ANNOTATION_PAGES, warnings)
+        counts = {name: 0 for name in CLASSES}
+        evidence = []
+        for item in annotations:
+            kind = classify_annotation(item, changed, unknown)
+            counts[kind] += 1
+            if kind not in ("notice", "generic"):
+                evidence.append((kind, item.get("annotation_level")))
+        truncated = _possibly_truncated(run, annotations)
+        match, conclusion, commit = run_base.get(run["name"], (None, None, None))
+        failing.append({
+            "name": sanitize(run["name"]),
+            "kind": "check_run",
+            "conclusion": run["conclusion"],
+            "url": sanitize(run.get("html_url"), 500),
+            "base_match": match,
+            "base_conclusion": conclusion,
+            "base_commit": commit,
+            "annotations": counts,
+            "possibly_truncated": truncated,
+            "examples": _examples(annotations, changed, unknown),
+            "verdict": _verdict(counts, evidence, truncated, match, conclusion, conclusion in FAILING_CONCLUSIONS),
+        })
+    for item in failing_statuses:
+        match, conclusion, commit = status_base.get(item["context"], (None, None, None))
+        failing.append({
+            "name": sanitize(item["context"]),
+            "kind": "status",
+            "conclusion": item["state"],
+            "url": sanitize(item.get("target_url"), 500),
+            "base_match": match,
+            "base_conclusion": conclusion,
+            "base_commit": commit,
+            "annotations": {name: 0 for name in CLASSES},
+            "possibly_truncated": False,
+            "examples": [],
+            "verdict": _verdict({name: 0 for name in CLASSES}, [], False, match, conclusion, conclusion in FAILING_STATES),
+        })
+    failing.sort(key=lambda entry: (entry["kind"], entry["name"]))
+    report = {
+        "pr": sanitize(pr.get("html_url"), 500) or f"https://github.com/{repo}/pull/{number}",
+        "head": head,
+        "base": {"ref": sanitize(base_ref), "sha": base_sha},
+        "pending": sum(1 for run in head_runs if run.get("status") != "completed"),
+        "failing": failing,
+        "summary": {verdict: sum(1 for entry in failing if entry["verdict"] == verdict) for verdict in VERDICTS},
+    }
+    if warnings:
+        report["warnings"] = warnings
+    return report
+
+
+def triage(references, fetch=None):
+    """Parse references, then classify each pull request. Calls GitHub with GET only.
+
+    A GitHub error on one pull request becomes an error entry for that pull request.
+    """
+    parsed = [parse_pr_reference(reference) for reference in references]
+    fetch = fetch or gh_fetch
+    reports = []
+    for repo, number in parsed:
+        try:
+            reports.append(triage_pr(repo, number, fetch))
+        except GitHubError as error:
+            reports.append({"pr": f"{repo}#{number}", "error": sanitize(str(error), 400)})
+    return {"status": "ci_triage", "reports": reports}

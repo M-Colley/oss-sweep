@@ -32,6 +32,7 @@ from .repositories import RepositoryStore
 from .fleet import CachedSource, partition
 from .supervisor import add_supervisor_parser, supervisor_command
 from .alerts import AlertStore, monitor_pull_requests
+from . import ci_triage
 from .bundle import add_bundle_parser, bundle_command
 from . import gate
 
@@ -1067,6 +1068,8 @@ def _parser():
     monitor.add_argument("--max-pages", type=int, default=10)
     alerts = commands.add_parser("alerts", help="Read the local intervention inbox")
     alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
+    triage = commands.add_parser("ci-triage", help="Classify failing checks on pull requests against the base branch (read-only)")
+    triage.add_argument("prs", nargs="+", metavar="PR", help="OWNER/REPO#N or https://github.com/OWNER/REPO/pull/N")
     fleet = commands.add_parser("fleet", help="Partition a text inventory into stable per-PC repository lists")
     fleet.add_argument("inventory", type=Path)
     fleet.add_argument("--workers", type=int, required=True)
@@ -1247,6 +1250,10 @@ def main(argv=None, *, managed_launcher=None):
         if args.command == "alerts":
             _emit({"status": "inbox", "alerts": AlertStore(state).list(active_only=not args.all)})
             return 0
+        if args.command == "ci-triage":
+            result = ci_triage.triage(args.prs)
+            _emit(result)
+            return 2 if any("error" in report for report in result["reports"]) else 0
         if args.command == "fleet":
             if args.out.exists():
                 raise ValueError("Use a new output directory for this fleet plan")
@@ -1365,7 +1372,11 @@ def main(argv=None, *, managed_launcher=None):
         if args.command == "pr-limit":
             event["next_command"] = ("Retry the GitHub limit check before opening a pull request."
                                      if isinstance(error, GitHubError) else "python -m oss_sweep pr-limit --help")
-        elif not config_path.is_file() and args.command not in ("managed", "demo", "skill", "monitor", "alerts", "fleet", "gate", "bundle", "discover", "pr-feedback", "queue", "repos", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS):
+        elif not config_path.is_file() and args.command not in (
+            "managed", "demo", "skill", "monitor", "alerts", "ci-triage", "fleet", "gate", "bundle",
+            "discover", "pr-feedback", "queue", "repos", "issues", "prepare", "export-task",
+            "import-result", "enqueue", *_UPGRADE_COMMANDS,
+        ):
             event["next_command"] = "python -m oss_sweep init"
         elif isinstance(error, FileNotFoundError):
             event["error"] = f"File not found: {error.filename}. Use the task or result path printed by the previous command."
@@ -1376,6 +1387,8 @@ def main(argv=None, *, managed_launcher=None):
             event["next_command"] = "python -m oss_sweep repos --help"
         elif args.command == "skill":
             event["next_command"] = "python -m oss_sweep skill --help"
+        elif args.command == "ci-triage":
+            event["next_command"] = "python -m oss_sweep ci-triage --help"
         _emit(event, sys.stderr)
         return 2
     except KeyboardInterrupt:
