@@ -23,6 +23,10 @@ class GitHubError(RuntimeError):
     pass
 
 
+class GitHubAccessError(GitHubError):
+    """GitHub denied this request or asked the client to stop sending requests."""
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -218,11 +222,13 @@ class GitHubClient:
                 data = response.read(MAX_RESPONSE_BYTES + 1)
                 link = response.headers.get("Link") if with_link else None
         except HTTPError as error:
-            retry = (error.headers or {}).get("Retry-After")
-            reset = (error.headers or {}).get("X-RateLimit-Reset")
+            response_headers = error.headers or {}
+            retry = response_headers.get("Retry-After")
+            reset = response_headers.get("X-RateLimit-Reset")
             suffix = (f"; retry after {retry} seconds" if retry and retry.isdigit() else "")
             suffix += (f"; rate reset Unix time {reset}" if reset and reset.isdigit() else "")
-            raise GitHubError(f"GitHub returned HTTP {error.code}{suffix}; no retry was made") from None
+            error_type = GitHubAccessError if error.code in (403, 429) else GitHubError
+            raise error_type(f"GitHub returned HTTP {error.code}{suffix}; no retry was made") from None
         except (URLError, OSError, TimeoutError, HTTPException):
             raise GitHubError("GitHub request failed; no retry was made") from None
         if len(data) > MAX_RESPONSE_BYTES:
@@ -254,6 +260,10 @@ class GitHubClient:
         if not isinstance(result, list):
             raise GitHubError("Expected a GitHub JSON array")
         return result
+
+    def get_with_link(self, path: str, params: dict | None = None):
+        """Read a REST page and its pagination header."""
+        return self._get_json(path, params, with_link=True)
 
     def _active_public_repo(self, repo):
         validate_repo(repo)
