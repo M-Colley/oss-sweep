@@ -58,8 +58,12 @@ class SelectionTests(unittest.TestCase):
             select_repositories([], [], self.store, limit=2)
         self.assertEqual(select_repositories([], [], self.store, excludes=["owner/three"], limit=2),
                          ["owner/one", "owner/two"])
-        with self.assertRaisesRegex(ValueError, "repos add"):
+        with self.assertRaisesRegex(ValueError, "Repository exclusions matched all candidates"):
             select_repositories([], [], self.store, excludes=["owner/one", "owner/two", "owner/three"])
+        empty_store = Mock()
+        empty_store.resolve.return_value = []
+        with self.assertRaisesRegex(ValueError, "repos add"):
+            select_repositories([], [], empty_store)
         with self.assertRaises(ValueError):
             select_repositories([], ["missing"], self.store)
         for limit in (0, 101, True, "20"):
