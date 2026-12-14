@@ -15,11 +15,14 @@ MAX_MESSAGE = 200
 MAX_EXAMPLES = 5
 FILE_PAGES = 30
 CHECK_PAGES = 10
+WORKFLOW_PAGES = 3
 ANNOTATION_PAGES = 10
 PER_PAGE = 100
 TRUNCATION_LEVEL_LIMIT = 10
 FAILING_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
 FAILING_STATES = frozenset({"failure", "error"})
+WORKFLOW_ATTENTION = ("startup_failure", "action_required")
+PR_WORKFLOW_EVENTS = ("pull_request", "pull_request_target")
 BASE_COMMITS = 5
 VERDICTS = ("added_lines", "also_fails_on_base", "unchanged_lines_only", "only_on_pr", "workflow_fails_on_base", "no_baseline")
 CLASSES = ("added", "unchanged", "outside", "unknown", "generic", "notice")
@@ -299,8 +302,103 @@ def _base_lookup(fetch, repo, base_ref, run_names, contexts, warnings):
     return (shas[0] if shas else None), run_found, status_found
 
 
+def _workflow_matches_head(run, head):
+    head_repo, run_repo = head.get("repo"), run.get("head_repository")
+    repo_id = head_repo.get("id") if isinstance(head_repo, dict) else None
+    branch = head.get("ref")
+    return (type(repo_id) is int and repo_id > 0
+            and isinstance(run_repo, dict) and run_repo.get("id") == repo_id
+            and isinstance(branch, str) and bool(branch) and run.get("head_branch") == branch)
+
+
+def _has_unique_workflow_head(fetch, repo, number, head, warnings):
+    # PRs to different base branches can share a fork branch and commit.
+    owner = head["repo"].get("owner")
+    login = owner.get("login") if isinstance(owner, dict) else None
+    if not isinstance(login, str) or not login:
+        warnings.append("Could not associate unlinked workflow runs because the PR head owner is unavailable.")
+        return False
+    page_warnings = []
+    try:
+        pulls = _pages(fetch, f"repos/{repo}/pulls", {"head": f"{login}:{head['ref']}", "state": "all"},
+                       None, WORKFLOW_PAGES, page_warnings)
+    except GitHubError as error:
+        warnings.append(f"Could not associate unlinked workflow runs: {sanitize(str(error), 400)}")
+        return False
+    warnings.extend(page_warnings)
+    matches = {pr["number"] for pr in pulls
+               if type(pr.get("number")) is int and isinstance(pr.get("head"), dict)
+               and pr["head"].get("sha") == head["sha"]}
+    if matches == {number} and not page_warnings:
+        return True
+    warnings.append("Could not associate unlinked workflow runs with a unique PR. Check for a shared PR head.")
+    return False
+
+
+def _workflow_order(run):
+    attempt = run.get("run_attempt")
+    return run["id"], attempt if type(attempt) is int else 0
+
+
+def _workflow_attention(fetch, repo, number, pr, warnings):
+    head = pr["head"]
+    try:
+        runs = _pages(fetch, f"repos/{repo}/actions/runs", {"head_sha": head["sha"]},
+                      "workflow_runs", WORKFLOW_PAGES, warnings)
+    except GitHubError as error:
+        warnings.append(f"Could not read workflow runs: {sanitize(str(error), 400)}")
+        return []
+
+    if not any(run.get("conclusion") in WORKFLOW_ATTENTION for run in runs):
+        return []
+
+    candidates = []
+    links_by_run = {}
+    for run in runs:
+        run_id, workflow_id = run.get("id"), run.get("workflow_id")
+        associated_prs = run.get("pull_requests")
+        if (type(run_id) is not int or run_id < 1 or type(workflow_id) is not int
+                or workflow_id < 1 or run.get("event") not in PR_WORKFLOW_EVENTS
+                or run.get("head_sha") != head["sha"] or not isinstance(associated_prs, list)):
+            continue
+        candidates.append(run)
+        if associated_prs:
+            links_by_run.setdefault(run_id, []).extend(associated_prs)
+
+    latest = {}
+    unique_head = None
+    pr_created = pr.get("created_at")
+    for run in candidates:
+        associated_prs = links_by_run.get(run["id"])
+        if associated_prs:
+            if not any(isinstance(link, dict) and link.get("number") == number for link in associated_prs):
+                continue
+        else:
+            run_created = run.get("created_at")
+            if (not isinstance(pr_created, str) or not isinstance(run_created, str)
+                    or run_created < pr_created or not _workflow_matches_head(run, head)):
+                continue
+            if unique_head is None:
+                unique_head = _has_unique_workflow_head(fetch, repo, number, head, warnings)
+            if not unique_head:
+                continue
+        key = (run["workflow_id"], run["event"])
+        if key not in latest or _workflow_order(run) > _workflow_order(latest[key]):
+            latest[key] = run
+
+    return [
+        {
+            "name": sanitize(run.get("name")) or f"Workflow {run['workflow_id']}",
+            "conclusion": run["conclusion"],
+            "url": f"https://github.com/{repo}/actions/runs/{run['id']}",
+        }
+        for run in sorted(latest.values(), key=lambda item: item["id"], reverse=True)
+        if run.get("status") == "completed" and run.get("conclusion") in WORKFLOW_ATTENTION
+    ]
+
+
 def triage_pr(repo, number, fetch):
-    """Classify every failing check of one pull request."""
+    """Classify failing checks and report workflow startup or approval issues."""
     warnings = []
     pr = fetch(f"repos/{repo}/pulls/{number}", {})
     head_metadata = pr.get("head") if isinstance(pr, dict) else None
@@ -369,6 +467,7 @@ def triage_pr(repo, number, fetch):
         "base": {"ref": sanitize(base_ref), "sha": base_sha},
         "pending": sum(1 for run in head_runs if run.get("status") != "completed"),
         "failing": failing,
+        "workflow_attention": _workflow_attention(fetch, repo, number, pr, warnings),
         "summary": {verdict: sum(1 for entry in failing if entry["verdict"] == verdict) for verdict in VERDICTS},
     }
     if warnings:

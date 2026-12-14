@@ -342,7 +342,7 @@ def _ci_triage_lines(data):
             continue
         base = report.get("base", {})
         lines.append(f"{_text(report.get('pr'))} (head {_text(report.get('head'))[:7]}, base {_text(base.get('ref'))}@{_text(base.get('sha'))[:7]}, "
-                     f"{_text(report.get('pending'))} pending)")
+                     f"{_text(report.get('pending'))} pending checks)")
         for item in report.get("failing", []):
             counts = item.get("annotations", {})
             note = " possibly truncated" if item.get("possibly_truncated") else ""
@@ -350,7 +350,11 @@ def _ci_triage_lines(data):
             lines.append("  " + _text(item.get("verdict")) + " | " + _text(item.get("name")) + " | base: " + _text(item.get("base_conclusion")) + matched
                          + " | annotations: " + (", ".join(f"{key} {_text(counts[key])}" for key in ("added", "unchanged", "outside", "unknown", "generic", "notice")
                                                        if counts.get(key)) or "none") + note)
-        if not report.get("failing"):
+        workflow_labels = {"startup_failure": "Workflow startup failure", "action_required": "Workflow requires action"}
+        for item in report.get("workflow_attention", []):
+            label = workflow_labels[item["conclusion"]]
+            lines.append(f"  {label} | {_text(item.get('name'))} | {_text(item.get('url'))}")
+        if not report.get("failing") and not report.get("workflow_attention"):
             lines.append("  No failing checks.")
         lines += ["  Warning: " + _text(warning) for warning in report.get("warnings", [])]
     lines.append(_CI_LEGEND)

@@ -136,6 +136,8 @@ Classify each failing check before fixing anything. The command is read-only. It
 python LAUNCHER --json ci-triage OWNER/REPO#N
 ```
 
+The `workflow_attention` list shows the latest workflows on the exact PR head that failed at startup or require action, including fork workflows waiting for approval. Each entry includes the Actions run URL. These workflows can appear before GitHub creates a check run. For runs without a PR link, the command checks that a single PR uses that head.
+
 Verdicts, first match wins:
 
 - `added_lines`: a warning or failure annotation falls on a line the pull request added.
@@ -153,5 +155,5 @@ Limits:
 - `also_fails_on_base` and `workflow_fails_on_base` do not show that the pull request added no new failure, so compare details before dismissing.
 - GitHub Actions keeps at most 10 annotations of each level per step. `possibly_truncated` marks runs at that limit, and such runs never get `unchanged_lines_only`.
 - Files without a patch in the diff cannot be classified by line.
-- Reads stop at 30 pages of files and 10 pages of checks. A `warnings` entry reports a reached cap.
+- Reads stop at 30 pages of files, 10 pages of checks, 3 pages of workflow runs and 3 pages of PRs sharing a head branch. A `warnings` entry reports a reached cap or an unavailable workflow lookup.
 - If GitHub fails for one pull request, that pull request gets an `error` entry, the others are still reported and the exit status is 2.
