@@ -176,6 +176,38 @@ class GitHubIssuesTests(unittest.TestCase):
         self.assertNotIn("comments", result)
         self.assertNotIn("secret-extra-field", json.dumps(result))
 
+    def test_issue_and_comment_bodies_remove_ansi_styling_before_truncation(self):
+        plain_body = "Details\r\n\t" + "x" * 5990
+        client = self.client([[issue(1, body=f"\x1b[32m{plain_body}\x1b[39m")]])
+        scanned = client.issues(REPOSITORY)
+        self.assertTrue(scanned["complete"])
+        self.assertEqual(scanned["issues"][0]["body"], plain_body)
+        self.assertFalse(scanned["issues"][0]["body_truncated"])
+
+        client = self.client([[comment(1, body="\t\x1b[38:2::10:20:30mDiscussion\x1b[0m\n")]])
+        sampled = client.issue_comments(REPOSITORY, 7, comments_total=1)
+        self.assertTrue(sampled["complete"])
+        self.assertEqual(sampled["comments"][0]["body"], "\tDiscussion\n")
+
+    def test_issue_text_keeps_rejecting_unexpected_terminal_controls(self):
+        cases = [
+            {"body": "\x1b[32mStyled\x1b[39m\x07"},
+            {"body": "x" * 6001 + "\x1b[32"},
+            {"body": "\x1b[2JErase display"},
+            {"body": "\x1b]8;;https://example.test\x07Link\x1b]8;;\x07"},
+            {"title": "\x1b[32mTitle\x1b[39m"},
+            {"labels": [{"name": "\x1b[32mbug\x1b[39m"}]},
+        ]
+        for overrides in cases:
+            client = self.client([])
+            client.get.side_effect = [METADATA, issue(1, **overrides)]
+            with self.subTest(fields=list(overrides)), self.assertRaisesRegex(GitHubError, "Malformed .* text"):
+                client.issue(REPOSITORY, 1)
+
+        client = self.client([[comment(1, body="\x1b[2JErase display")]])
+        with self.assertRaisesRegex(GitHubError, "Malformed issue comment body text"):
+            client.issue_comments(REPOSITORY, 7, comments_total=1)
+
     def test_invalid_arguments_fail_before_repository_or_issue_requests(self):
         cases = [{"state": "anything"}, {"labels": "bug"}, {"labels": ["a,b"]}, {"labels": ["bad\nlabel"]},
                  {"labels": ["\ud800"]}, {"limit": 0}, {"limit": True}, {"limit": 10001},
