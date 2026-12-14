@@ -1,5 +1,7 @@
 import base64
+from datetime import date
 import io
+import json
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
@@ -15,11 +17,104 @@ def repository(name, **overrides):
     return result
 
 
+def pull(number, author, created_at, **metadata):
+    return {"number": number, "user": {"login": author}, "created_at": created_at, **metadata}
+
+
 class FakeResponse(io.BytesIO):
     status = 200
 
 
 class GitHubTests(unittest.TestCase):
+    def test_pull_request_count_includes_closed_and_draft_prs_on_the_utc_date(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=repository("project"))
+        client._get_json = Mock(side_effect=[
+            ([pull(5, "other-user", "2026-12-11T20:00:00Z"),
+              pull(4, "Test-User", "2026-12-11T19:00:00Z", state="closed")],
+             '<https://api.github.com/repositories/123/pulls?page=2>; rel="next"'),
+            ([pull(3, "TEST-USER", "2026-12-11T00:00:00Z", state="open", draft=True),
+              pull(2, "test-user", "2026-12-10T23:59:59Z", state="closed")], None),
+        ])
+        count = client.count_pull_requests("owner/project", "test-user", date(2026, 12, 11))
+        self.assertEqual(count, 2)
+        self.assertEqual([call.args for call in client._get_json.call_args_list], [
+            ("/repos/owner/project/pulls", {"state": "all", "sort": "created", "direction": "desc",
+                                           "per_page": 50, "page": page})
+            for page in (1, 2)
+        ])
+        self.assertTrue(all(call.kwargs == {"with_link": True} for call in client._get_json.call_args_list))
+
+    def test_pull_request_count_since_verifies_the_inclusive_window_across_pages(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=repository("project"))
+        pages = [
+            [pull(8, "test-user", "2026-12-11T20:00:01Z"),
+             pull(7, "Test-User", "2026-12-11T20:00:00Z", state="closed", merged_at="2026-12-11T20:00:00Z"),
+             pull(6, "other-user", "2026-12-11T17:00:00Z")],
+            [pull(5, "test-user", "2026-12-06T00:00:00Z", state="open", draft=True),
+             pull(4, "test-user", "2026-12-04T18:07:10Z", state="closed"),
+             pull(3, "test-user", "2026-12-04T18:07:09Z", state="closed")],
+        ]
+        responses = []
+        for next_page, items in enumerate(pages, 2):
+            response = FakeResponse(json.dumps(items).encode("utf-8"))
+            response.headers = {"Link": f'<https://api.github.com/repositories/123/pulls?page={next_page}>; rel="next"'}
+            responses.append(response)
+        client._opener.open = Mock(side_effect=responses)
+        count = client.count_pull_requests_since("owner/project", "test-user",
+                                                 "2026-12-04T18:07:10Z", "2026-12-11T20:00:00Z")
+        self.assertEqual(count, 3)
+        self.assertEqual(client._opener.open.call_count, 2)
+
+    def test_pull_request_count_reads_pagination_header_from_http_response(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=repository("project"))
+        first_page = FakeResponse(b"[]")
+        first_page.headers = {"Link": '<https://api.github.com/pulls?page=2>; rel="next", '
+                                      '<https://api.github.com/pulls?page=2>; rel="last"'}
+        next_page = FakeResponse(json.dumps([pull(5, "test-user", "2026-12-11T20:00:00Z")]).encode("utf-8"))
+        next_page.headers = {"Link": '<https://api.github.com/pulls?page=1>; rel="prev", '
+                                     '<https://api.github.com/pulls?page=1>; rel="first"'}
+        client._opener.open = Mock(side_effect=[first_page, next_page])
+        count = client.count_pull_requests("owner/project", "test-user", date(2026, 12, 11))
+        self.assertEqual(count, 1)
+        requests = [call.args[0].full_url for call in client._opener.open.call_args_list]
+        self.assertTrue(requests[1].startswith("https://api.github.com/repos/owner/project/pulls?"))
+        self.assertTrue(requests[1].endswith("&page=2"))
+
+    def test_pull_request_count_refuses_incomplete_or_changed_listing(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=repository("project"))
+        entry = pull(5, "other-user", "2026-12-11T20:00:00Z")
+        client._get_json = Mock(return_value=([entry], '<https://api.github.com/pulls?page=2>; rel="next"'))
+        with patch("oss_sweep.github.MAX_PULL_REQUEST_PAGES", 1):
+            with self.assertRaisesRegex(GitHubError, "page limit"):
+                client.count_pull_requests("owner/project", "test-user", date(2026, 12, 11))
+        with self.assertRaisesRegex(GitHubError, "changed during pagination"):
+            client.count_pull_requests("owner/project", "test-user", date(2026, 12, 11))
+
+    def test_pull_request_count_checks_sort_order_after_crossing_the_cutoff(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=repository("project"))
+        client._get_json = Mock(return_value=([
+            pull(5, "test-user", "2026-12-11T20:00:00Z"),
+            pull(4, "test-user", "2026-12-10T23:59:59Z"),
+            pull(3, "test-user", "2026-12-11T00:00:00Z"),
+        ], None))
+
+        with self.assertRaisesRegex(GitHubError, "changed during pagination"):
+            client.count_pull_requests("owner/project", "test-user", date(2026, 12, 11))
+
+    def test_pull_request_count_rejects_a_partially_valid_pagination_header(self):
+        client = GitHubClient()
+        client.get = Mock(return_value=repository("project"))
+        prev = '<https://api.github.com/pulls?page=1>; rel="prev"'
+        for header in (f'{prev}, <unterminated; rel="next"', f'{prev}, {prev}'):
+            client._get_json = Mock(return_value=([pull(5, "test-user", "2026-12-11T20:00:00Z")], header))
+            with self.subTest(header=header), self.assertRaisesRegex(GitHubError, "Malformed GitHub pagination"):
+                client.count_pull_requests("owner/project", "test-user", date(2026, 12, 11))
+
     def test_discovery_paginates_past_filtered_repositories(self):
         client = GitHubClient()
         first_page = [repository(f"fork-{i}", fork=True) for i in range(97)]
@@ -60,6 +155,43 @@ class GitHubTests(unittest.TestCase):
             with self.subTest(query_length=len(query), limit=limit), self.assertRaises(ValueError):
                 client.discover(query, limit)
         client.get.assert_not_called()
+
+    def test_starred_discovers_unique_public_candidates_across_pages(self):
+        client = GitHubClient()
+        first_page = [repository("one")] + [repository(f"fork-{i}", fork=True) for i in range(99)]
+        client.get_list = Mock(side_effect=[
+            first_page,
+            [repository("ONE"), repository("private", private=True), repository("archived", archived=True),
+             repository("disabled", disabled=True), repository("two")],
+        ])
+
+        result = client.starred("M-Colley", limit=3)
+
+        self.assertEqual([item["repository"] for item in result["repositories"]], ["owner/one", "owner/two"])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["scanned_results"], 105)
+        self.assertEqual([call.args for call in client.get_list.call_args_list], [
+            ("/users/M-Colley/starred", {"sort": "created", "direction": "desc", "per_page": 100, "page": page})
+            for page in (1, 2)
+        ])
+
+    def test_starred_reports_a_truncated_result_and_rejects_invalid_username(self):
+        client = GitHubClient()
+        client.get_list = Mock(return_value=[repository("one"), repository("two")])
+
+        with self.assertRaises(ValueError):
+            client.starred("../user")
+        client.get_list.assert_not_called()
+
+        result = client.starred("octocat", limit=1)
+        self.assertEqual(result["returned"], 1)
+        self.assertFalse(result["complete"])
+        self.assertIn("result limit", result["coverage"])
+        self.assertEqual(result["next_cursor"], {"page": 1, "offset": 1})
+
+        resumed = client.starred("octocat", limit=1, start_page=1, start_offset=1)
+        self.assertEqual([item["repository"] for item in resumed["repositories"]], ["owner/two"])
+        self.assertTrue(resumed["complete"])
 
     def test_snapshot_resolves_branch_once_then_uses_immutable_tree_sha(self):
         client = GitHubClient()
@@ -112,6 +244,46 @@ class GitHubTests(unittest.TestCase):
 
     def test_redirects_are_not_followed(self):
         self.assertIsNone(_NoRedirect().redirect_request(None, None, 302, "secret", {}, "https://evil.test"))
+
+    def test_transport_authenticates_with_the_first_nonempty_token(self):
+        cases = [
+            ({}, None),
+            ({"GITHUB_TOKEN": "", "GH_TOKEN": ""}, None),
+            ({"GITHUB_TOKEN": "primary-token"}, "Bearer primary-token"),
+            ({"GH_TOKEN": "cli-token"}, "Bearer cli-token"),
+            ({"GITHUB_TOKEN": "", "GH_TOKEN": "cli-token"}, "Bearer cli-token"),
+            ({"GITHUB_TOKEN": "primary-token", "GH_TOKEN": "ignored token"}, "Bearer primary-token"),
+        ]
+        for environment, authorization in cases:
+            with (
+                self.subTest(variables=tuple(environment)),
+                patch.dict("os.environ", environment, clear=True),
+                patch("oss_sweep.github.build_opener") as build_opener,
+            ):
+                client = GitHubClient()
+                build_opener.return_value.open.return_value = FakeResponse(b"{}")
+
+                self.assertEqual(client.get("/search/repositories"), {})
+
+                request = build_opener.return_value.open.call_args.args[0]
+                self.assertEqual(request.get_header("Authorization"), authorization)
+
+    def test_transport_rejects_the_selected_invalid_token_without_a_request(self):
+        for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+            environment = {"GH_TOKEN": "cli-token", name: "invalid-token\n"}
+            with (
+                self.subTest(name=name),
+                patch.dict("os.environ", environment, clear=True),
+                patch("oss_sweep.github.build_opener") as build_opener,
+            ):
+                client = GitHubClient()
+                build_opener.return_value.open.return_value = FakeResponse(b"{}")
+
+                with self.assertRaises(GitHubError) as caught:
+                    client.get("/search/repositories")
+
+                self.assertEqual(str(caught.exception), f"{name} contains invalid characters")
+                build_opener.return_value.open.assert_not_called()
 
     def test_transport_redacts_credential_urls_and_raw_error_messages(self):
         with patch.dict("os.environ", {"GITHUB_TOKEN": "secret-github-key"}, clear=True):

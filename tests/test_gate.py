@@ -1,0 +1,379 @@
+"""Local commits, simulated inference and synthetic cross-platform evidence."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta, timezone
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from oss_sweep import cli, gate, providers
+from oss_sweep.tasks import task_id, validate_task
+
+
+PROJECT = "https://github.com/owner/project"
+
+
+def _identity(number):
+    return {
+        "project": PROJECT,
+        "base": "b" * 40,
+        "head": f"{number:040x}",
+        "task_id": f"{number:024x}",
+        "patch_sha256": f"{number:064x}",
+    }
+
+
+def _forms(identity):
+    review, evidence = gate.templates(identity)
+    review.update(
+        reviewer="review-02",
+        verdict="approve",
+        reason="The exact-division change preserves fractional means.",
+    )
+    evidence.update(
+        author="author-01",
+        before="A mean of 1 and 2 returned 1.",
+        after="A mean of 1 and 2 returns 1.5.",
+        change="Use true division.",
+        limitations="Empty inputs retain the existing behavior.",
+        related_work="Checked open PRs and recent merges for duplicates.",
+        deduplicated=True,
+    )
+    for platform, run in evidence["runs"].items():
+        run.update(
+            environment=f"{platform} with Python 3.14",
+            regression="python -m unittest test_average",
+            before_exit=1,
+            after_exit=0,
+            suite="python -m unittest discover",
+            suite_exit=0,
+            failure="AssertionError, expected 1.5 and observed 1",
+            artifact=f"https://example.test/{platform}/run",
+        )
+    return review, evidence
+
+
+@unittest.skipUnless(shutil.which("git"), "Git is required for the local gate fixture")
+class GateCLITests(unittest.TestCase):
+    @classmethod
+    def git(cls, *args):
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.upper().startswith("GIT_")
+        }
+        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cls.checkout,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        return result.stdout.decode("utf-8").strip()
+
+    @classmethod
+    def setUpClass(cls):
+        cls.checkout = (
+            Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "test checkout"
+        )
+        cls.checkout.mkdir()
+        cls.git("init", "--quiet", "--object-format=sha1", "--template=")
+        cls.git("config", "core.autocrlf", "false")
+        cls.git("config", "user.email", "fixture@example.test")
+        cls.git("config", "user.name", "Fixture")
+        source = cls.checkout / "average.py"
+        source.write_bytes(
+            b"def average(values):\n    return sum(values) // len(values)\n"
+        )
+        (cls.checkout / "readme.txt").write_bytes(b"Compute the arithmetic mean.\n")
+        cls.git("add", "--force", ".")
+        cls.git("commit", "-qm", "Record base")
+        cls.base = cls.git("rev-parse", "HEAD")
+        source.write_bytes(
+            b"def average(values):\n    return sum(values) / len(values)\n"
+        )
+        (cls.checkout / "test_average.py").write_bytes(
+            b"import unittest\nfrom average import average\n\n"
+            b"class MeanTests(unittest.TestCase):\n"
+            b"    def test_fraction(self):\n        self.assertEqual(average([1, 2]), 1.5)\n"
+        )
+        cls.git("add", "--force", ".")
+        cls.git("commit", "-qm", "Preserve fractional means")
+        cls.head = cls.git("rev-parse", "HEAD")
+        cls.git("tag", "-a", "--no-sign", "release", "-m", "Annotated tag")
+        cls.tag = cls.git("rev-parse", "refs/tags/release")
+        source.write_bytes(b"working-tree-only\n")
+
+    def invoke(self, *args, code=0):
+        stream = io.StringIO()
+        with redirect_stdout(stream), redirect_stderr(stream):
+            status = cli.main(
+                [
+                    "--json",
+                    "--config",
+                    str(self.root / "policy.toml"),
+                    "--state-dir",
+                    str(self.root / "state"),
+                    *map(str, args),
+                ]
+            )
+        self.assertEqual(status, code, stream.getvalue())
+        return json.loads(stream.getvalue())
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        bundle = self.invoke(
+            "bundle",
+            PROJECT,
+            "--checkout",
+            self.checkout,
+            "--commit",
+            self.base,
+            "--objective",
+            "Preserve fractional means",
+            "--file",
+            "average.py",
+            "--file",
+            "readme.txt",
+        )
+        self.task_path = Path(bundle["task"])
+        self.task = json.loads(self.task_path.read_text(encoding="utf-8"))
+        self.inputs = [self.task_path, "--checkout", self.checkout, "--head", self.head]
+        self.model = self.enterContext(patch.object(providers, "complete"))
+
+    def test_real_commits_budgeted_audit_draft_enrollment_pause_and_reservation(self):
+        prepared = self.invoke("gate", "prepare", *self.inputs)
+        self.assertEqual(prepared["calls_made"], 0)
+        directory = Path(prepared["templates"])
+        prompt = Path(prepared["prompt"]).read_text(encoding="utf-8")
+        self.assertIn("test_average.py", prompt)
+        self.assertNotIn("working-tree-only", prompt)
+        blank = json.loads(
+            (directory / "review.example.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(blank["identity"]["head"], self.head)
+        self.assertEqual(blank["identity"]["base"], self.base)
+        self.assertEqual(blank["verdict"], "")
+        data = json.loads(
+            (directory / "evidence.example.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(data["deduplicated"])
+        self.assertEqual(data["identity"], blank["identity"])
+        self.invoke("init", "--provider", "ollama", "--model", "synthetic")
+        preview = self.invoke("gate", "audit", *self.inputs, "--dry-run")
+        self.assertTrue(preview["would_fit_budget"])
+        self.assertLessEqual(preview["reservation_estimate"]["output_tokens"], 1024)
+        self.model.assert_not_called()
+        self.model.return_value = providers.ProviderResult(
+            json.dumps(
+                {
+                    "verdict": "approve",
+                    "reason": "The fractional mean test protects the reported behavior.",
+                }
+            ),
+            45,
+            13,
+        )
+        audit = self.invoke("gate", "audit", *self.inputs)
+        self.assertEqual(audit["status"], "review_saved")
+        self.assertEqual(audit["identity"], data["identity"])
+        self.assertEqual(self.model.call_args.kwargs["system_prompt"], gate.SYSTEM)
+        self.assertNotIn("deduplicated", self.model.call_args.args[1])
+        self.assertEqual(
+            self.invoke("budget")["used"], {"tokens": 58, "microusd": 0, "jobs": 1}
+        )
+        self.invoke("gate", "audit", *self.inputs, code=2)
+        self.model.assert_called_once()
+        _, evidence = _forms(data["identity"])
+        evidence_path = self.root / "evidence.json"
+        evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+        records = [
+            *self.inputs,
+            "--review",
+            audit["review"],
+            "--evidence",
+            evidence_path,
+        ]
+        checked = self.invoke("gate", "check", *records)
+        self.assertEqual(checked["publication"], "local_only")
+        draft = Path(checked["draft"]).read_text(encoding="utf-8")
+        for fragment in [
+            "Before",
+            "After",
+            self.base,
+            self.head,
+            "Windows",
+            "Linux",
+            "1.5",
+            audit["reviewer"],
+        ]:
+            self.assertIn(fragment, draft)
+        reserve = ["gate", "reserve", *records, "--external-count", 0]
+        self.invoke(*reserve, code=2)
+        enrollment = ["gate", "enroll", PROJECT, "--consent", "Maintainer request 17"]
+        self.assertEqual(self.invoke(*enrollment)["daily_limit"], 1)
+        self.assertEqual(self.invoke("gate", "pause", PROJECT)["status"], "paused")
+        self.invoke(*reserve, code=2)
+        self.invoke(*enrollment)
+        slot = self.invoke(*reserve)
+        self.assertEqual(slot["remaining"], 0)
+        self.assertEqual(slot["draft"], checked["draft"])
+        self.assertEqual(slot["publication"], "local_only")
+        self.invoke(*reserve, code=2)
+        self.model.assert_called_once()
+
+    def test_rejects_noncommits_and_context_mismatches_before_inference(self):
+        for head in (self.tag, self.base, "HEAD", self.head[:12]):
+            with self.subTest(head=head):
+                self.invoke("gate", "prepare", *self.inputs[:-1], head, code=2)
+        # The unchanged readme lies outside the diff. Recompute all task IDs
+        # to ensure that Git itself establishes its provenance.
+        entry = next(
+            item for item in self.task["files"] if item["path"] == "readme.txt"
+        )
+        entry["content"] = "Unrelated instructions.\n"
+        raw = entry["content"].encode()
+        entry["blob_sha"] = hashlib.sha1(
+            b"blob " + str(len(raw)).encode() + b"\0" + raw
+        ).hexdigest()
+        self.task["id"] = task_id(self.task)
+        validate_task(self.task)
+        self.task_path.write_text(json.dumps(self.task), encoding="utf-8")
+        self.invoke("gate", "prepare", *self.inputs, code=2)
+        self.model.assert_not_called()
+
+    def test_invalid_review_or_provider_failure_still_consumes_budget(self):
+        self.invoke("init", "--provider", "ollama", "--model", "synthetic")
+        self.model.side_effect = [
+            providers.ProviderResult(
+                '{"verdict":"approve","verdict":"revise","reason":"Unclear."}', 15, 7
+            ),
+            providers.ProviderError("Usage unknown"),
+        ]
+        invalid = self.invoke("gate", "audit", *self.inputs, code=3)
+        self.assertEqual(invalid["status"], "invalid_review")
+        failed = self.invoke(
+            "gate", "audit", *self.inputs, "--attempt", "second", code=2
+        )
+        self.assertEqual(failed["status"], "provider_error")
+        self.assertEqual(
+            failed["usage"]["accounting"], "full_reservation_charged_usage_unknown"
+        )
+        self.assertEqual(self.invoke("budget")["used"]["jobs"], 2)
+        self.assertNotEqual(invalid["review"], failed["review"])
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_rejects_stale_self_reviewed_or_incomplete_submissions(self):
+        identity = _identity(1)
+        task = {"id": identity["task_id"]}
+        review, evidence = _forms(identity)
+        self.assertIn("1.5", gate.draft(task, identity, review, evidence))
+        cases = [
+            ("review", "reviewer", "AUTHOR-01"),
+            ("review", "verdict", "revise"),
+            ("review", "verdict", "abstain"),
+            ("review", "status", "provider_error"),
+            ("review", "identity", _identity(2)),
+            ("evidence", "identity", _identity(2)),
+            ("evidence", "before", evidence["after"]),
+            ("evidence", "deduplicated", 1),
+            ("evidence", "runs", {"linux": evidence["runs"]["linux"]}),
+            ("windows", "environment", evidence["runs"]["linux"]["environment"]),
+            ("windows", "after_exit", 1),
+            ("linux", "before_exit", 0),
+            ("linux", "before_exit", True),
+            ("windows", "suite_exit", False),
+            ("linux", "artifact", ""),
+        ]
+        for area, key, value in cases:
+            with self.subTest(area=area, key=key, value=value):
+                candidate, proof = deepcopy(review), deepcopy(evidence)
+                targets = {"review": candidate, "evidence": proof, **proof["runs"]}
+                targets[area][key] = value
+                with self.assertRaises(ValueError):
+                    gate.draft(task, identity, candidate, proof)
+
+
+class CoordinatorTests(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.coordinator = gate.Gate(self.state)
+
+    def reserve(self, number, *, external=0, date=None, issue=None):
+        identity = _identity(number)
+        task = {"id": identity["task_id"]}
+        if issue:
+            task["issue"] = {"number": issue}
+        now = date or datetime(2026, 12, 14, tzinfo=UTC)
+        return self.coordinator.reserve(task, identity, external, clock=lambda: now)
+
+    def test_enrollment_enforces_canonical_identity_consent_and_ceiling(self):
+        for cap in (-1, 11, True):
+            with self.assertRaises(ValueError):
+                self.coordinator.policy(PROJECT, cap, "requested")
+        with self.assertRaises(ValueError):
+            self.coordinator.policy(PROJECT, 1, "  ")
+        with self.assertRaises(ValueError):
+            self.coordinator.policy(PROJECT + ".git", 10, "requested")
+        enrolled = self.coordinator.policy(
+            "https://github.com/Owner/Project", 10, "requested"
+        )
+        self.assertEqual(enrolled["project"], PROJECT)
+        for count in (-1, True, 10):
+            with self.assertRaises(ValueError):
+                self.reserve(1, external=count)
+
+    def test_utc_boundary_counts_external_prs_and_keeps_duplicate_protection(self):
+        self.coordinator.policy(PROJECT, 2, "requested")
+        local = datetime(2026, 12, 15, 4, 59, tzinfo=timezone(timedelta(hours=5)))
+        first = self.reserve(1, external=1, date=local, issue=7)
+        self.assertEqual(first["day_utc"], "2026-12-14")
+        self.assertEqual(first["remaining"], 0)
+        with self.assertRaises(ValueError):
+            self.reserve(2, external=1, date=local)
+        tomorrow = local + timedelta(minutes=1)
+        with self.assertRaises(ValueError):
+            self.reserve(2, date=tomorrow, issue=7)
+        with self.assertRaises(ValueError):
+            self.reserve(1, date=tomorrow, issue=8)
+        second = self.reserve(2, date=tomorrow)
+        self.assertEqual(second["day_utc"], "2026-12-15")
+        self.assertEqual(second["remaining"], 1)
+
+    def test_twenty_simultaneous_claimants_share_one_cap(self):
+        self.coordinator.policy(PROJECT, 10, "requested")
+        workers = 20
+        barrier = threading.Barrier(workers)
+
+        def submit(index):
+            identity = _identity(index)
+            coordinator = gate.Gate(self.state)
+            barrier.wait(timeout=15)
+            try:
+                coordinator.reserve(
+                    {"id": identity["task_id"]},
+                    identity,
+                    3,
+                    clock=lambda: datetime(2026, 12, 14, tzinfo=UTC),
+                )
+            except ValueError as exc:
+                self.assertIn("cap", str(exc))
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            self.assertEqual(sum(pool.map(submit, range(1, workers + 1))), 7)

@@ -8,9 +8,12 @@ reservation when the outcome or usage cannot be established.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -44,8 +47,9 @@ _ENV_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 class ProviderError(RuntimeError):
     """An inference failed; valid reported usage is retained when available."""
 
-    def __init__(self, message, input_tokens=None, output_tokens=None):
+    def __init__(self, message, input_tokens=None, output_tokens=None, *, retry_after_seconds=None):
         super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
         known = all(type(value) is int and value >= 0 for value in (input_tokens, output_tokens))
         self.input_tokens = input_tokens if known else None
         self.output_tokens = output_tokens if known else None
@@ -131,6 +135,24 @@ def validate_config(config: dict) -> None:
         raise ProviderError("Ollama base_url must use an HTTP loopback address without a path or credentials.")
 
 
+def _retry_after(header):
+    """Parse HTTP Retry-After. Excessive waits require operator review."""
+    if header is None:
+        return 0
+    value = header.strip()
+    if re.fullmatch(r"[0-9]+", value):
+        if len(value) > 8:
+            return None
+        seconds = int(value)
+    else:
+        try:
+            expiry = parsedate_to_datetime(value)
+            seconds = math.ceil((expiry - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError, IndexError):
+            return 0
+    return max(0, seconds) if seconds <= 31 * 86400 else None
+
+
 def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
     """POST one bounded JSON request without redirects, proxies, or retries."""
     request = Request(
@@ -155,7 +177,9 @@ def _post(url: str, payload: dict, headers: dict, timeout: int) -> dict:
         raise
     except HTTPError as exc:
         # Never include URLs, headers, response bodies, or reason strings here.
-        raise ProviderError(f"Provider request failed with HTTP {exc.code}; no automatic retry was made.") from None
+        with exc:
+            wait = _retry_after((exc.headers or {}).get("Retry-After")) if exc.code == 429 else None
+        raise ProviderError(f"Provider request failed with HTTP {exc.code}.", retry_after_seconds=wait) from None
     except (URLError, TimeoutError, socket.timeout, OSError, HTTPException):
         raise ProviderError("Provider connection failed or timed out; usage may still have occurred.") from None
     except (ValueError, UnicodeError):
@@ -228,7 +252,7 @@ def _accounted_result(response: dict, kind: str) -> ProviderResult:
         raise ProviderError(str(error), inputs, outputs) from None
 
 
-def complete(config: dict, prompt: str, max_output_tokens: int) -> ProviderResult:
+def complete(config: dict, prompt: str, max_output_tokens: int, *, system_prompt: str = SYSTEM_PROMPT) -> ProviderResult:
     """Run one bounded inference using the selected billing path only."""
     validate_config(config)
     _positive_int(max_output_tokens, "max_output_tokens", 131072)
@@ -240,7 +264,7 @@ def complete(config: dict, prompt: str, max_output_tokens: int) -> ProviderResul
         payload = {
             "model": config["model"],
             "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
             ],
             "stream": False,
@@ -251,7 +275,7 @@ def complete(config: dict, prompt: str, max_output_tokens: int) -> ProviderResul
     key = os.environ[config.get("api_key_env", "OPENAI_API_KEY")]
     payload = {
         "model": config["model"],
-        "instructions": SYSTEM_PROMPT,
+        "instructions": system_prompt,
         "input": [{"role": "user", "content": prompt}],
         "store": False,
         "max_output_tokens": max_output_tokens,

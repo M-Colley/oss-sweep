@@ -98,8 +98,10 @@ class IssueCatalog:
             return None
         if not re.fullmatch(r"[a-f0-9]{24}", row["task_id"]):
             raise ValueError("Invalid issue task mapping in the local catalog")
-        return {"task_id": row["task_id"], "enqueued": bool(row["enqueued"]),
-                "base_branch": row["base_branch"]}
+        mapping = {"task_id": row["task_id"], "enqueued": bool(row["enqueued"])}
+        if row["base_branch"] is not None:
+            mapping["base_branch"] = row["base_branch"]
+        return mapping
 
     def register(self, repository, number, task_id, refresh=False, *, base_branch=None):
         with self._transaction() as connection:

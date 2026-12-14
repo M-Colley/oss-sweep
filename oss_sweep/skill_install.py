@@ -105,7 +105,7 @@ def _skill_files(source):
 
 
 def install_skill(source: Path, destination: Path, project_root: Path | None = None,
-                  workspace: Path | None = None) -> dict:
+                  workspace: Path | None = None, *, managed_launcher: Path | None = None) -> dict:
     """Stage and install a new copy; existing destinations are always refused.
 
     A checkout pointer uses the validated source tree. ``project_root=None``
@@ -142,8 +142,10 @@ def install_skill(source: Path, destination: Path, project_root: Path | None = N
             shutil.copyfile(source / relative, target, follow_symlinks=False)
         _skill_files(stage)
         pointer = stage / "skill.local.json"
-        pointer.write_text(json.dumps({"project_root": str(root) if root is not None else None,
-                                       "workspace": str(shared)}, indent=2) + "\n", encoding="utf-8")
+        settings = {"project_root": str(root) if root is not None else None, "workspace": str(shared)}
+        if managed_launcher is not None:
+            settings["managed_launcher"] = str(managed_launcher)
+        pointer.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
         os.chmod(pointer, 0o600)
         if destination.exists() or _is_link(destination):
             raise ValueError("Skill destination appeared during installation; no files were replaced")

@@ -16,6 +16,10 @@ from uuid import uuid4
 class BudgetExceeded(ValueError):
     """A new request would exceed at least one configured weekly cap."""
 
+    def __init__(self, message, *, retry_at=None):
+        super().__init__(message)
+        self.retry_at = retry_at
+
 
 class DuplicateJob(ValueError):
     """This ledger has already reserved this job key, including in a prior week."""
@@ -88,6 +92,11 @@ class BudgetLedger:
             columns = tuple(r[1] for r in conn.execute("PRAGMA table_info(reservations)"))
             if columns != _COLUMNS:
                 raise ValueError("Unsupported budget database columns")
+            # Existing v1 ledgers gain the same small, ordered index on first open.
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS reservations_pending "
+                "ON reservations(created_at, id) WHERE status = 'reserved'"
+            )
 
     @contextmanager
     def _transaction(self):
@@ -120,25 +129,32 @@ class BudgetLedger:
         used = dict.fromkeys(self.caps, 0)
         reserved = dict.fromkeys(self.caps, 0)
         outstanding = []
-        rows = conn.execute(
-            "SELECT * FROM reservations WHERE period_start = ? OR status = 'reserved' "
-            "ORDER BY created_at, id", (start,)
-        )
-        for row in rows:
-            if row["status"] == "reserved":
-                reserved["tokens"] += row["reserved_tokens"]
-                reserved["microusd"] += row["reserved_microusd"]
-                reserved["jobs"] += 1
-                outstanding.append({
-                    "id": row["id"], "job_key": row["job_key"],
+        # Each query uses its own index within the same transaction. Sum in
+        # Python because actual charges can overrun SQLite's integer range.
+        for tokens, microusd in conn.execute(
+            "SELECT actual_tokens, actual_microusd FROM reservations "
+            "WHERE period_start = ? AND status = 'settled'",
+            (start,),
+        ):
+            used["tokens"] += tokens
+            used["microusd"] += microusd
+            used["jobs"] += 1
+        for row in conn.execute(
+            "SELECT id, job_key, period_start, reserved_tokens, reserved_microusd "
+            "FROM reservations WHERE status = 'reserved' ORDER BY created_at, id"
+        ):
+            reserved["tokens"] += row["reserved_tokens"]
+            reserved["microusd"] += row["reserved_microusd"]
+            reserved["jobs"] += 1
+            outstanding.append(
+                {
+                    "id": row["id"],
+                    "job_key": row["job_key"],
                     "period_start": row["period_start"],
                     "tokens": row["reserved_tokens"],
                     "microusd": row["reserved_microusd"],
-                })
-            else:
-                used["tokens"] += row["actual_tokens"]
-                used["microusd"] += row["actual_microusd"]
-                used["jobs"] += 1
+                }
+            )
         return {
             "period_start": start, "period_end": end, "caps": dict(self.caps),
             "used": used, "reserved": reserved,
@@ -162,7 +178,15 @@ class BudgetLedger:
             exceeded = [k for k in self.caps if
                         snapshot["used"][k] + snapshot["reserved"][k] + requested[k] > self.caps[k]]
             if exceeded:
-                raise BudgetExceeded("Weekly budget exceeded: " + ", ".join(exceeded))
+                # Outstanding reservations carry over. A reset alone cannot
+                # admit an oversized request or release an unresolved charge.
+                fits_next_week = all(
+                    snapshot["reserved"][k] + requested[k] <= self.caps[k] for k in self.caps
+                )
+                raise BudgetExceeded(
+                    "Weekly budget exceeded: " + ", ".join(exceeded),
+                    retry_at=snapshot["period_end"] if fits_next_week else None,
+                )
             reservation_id = uuid4().hex
             conn.execute(
                 "INSERT INTO reservations (id, job_key, period_start, reserved_tokens, "
