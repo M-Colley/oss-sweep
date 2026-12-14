@@ -99,3 +99,29 @@ python LAUNCHER --json worker --max-jobs 1
 ```
 
 That route uses the configured Ollama/OpenAI provider, not the host conversation's model allowance. Honor the selected provider and budget; unknown request outcomes remain accounted for, and failed/uncertain work is not automatically replayed. A PR is a separate host-agent action, governed by the user's requested scope and the PR reference.
+
+## Multi-PC pilot
+
+Use one approved inventory and one coordinator. Replace the example batch below with a file assigned to this PC. Keep the local configuration, SQLite files and credentials on their originating machine.
+
+```text
+python LAUNCHER --json fleet inventory.txt --workers 10 --batch-size 20 --out plan-01
+python LAUNCHER --json --repos-file plan-01/pc-01-batch-0001.json issues --limit 5
+```
+
+Choose an applicable issue or reproduce a model-discovered failure on the base. Check related work before spending inference. Use exact source and test paths. For an existing trusted GitHub, GitLab or Codeberg mirror, use `bundle URL --checkout MIRROR --commit BASE_SHA --objective OBJECTIVE --file PATH`. Use a full commit ID.
+
+For configured workers, an OS scheduler can call `supervise --max-jobs 1 --desktop` periodically. A weekly wait resumes after reset. Explicit HTTP 429 refusals permit two delayed, separately budgeted retries. Inspect ambiguous failures and provider usage before using `supervise --resume` to dispatch other work.
+
+Commit the author agent's patch in an authorized checkout. Give a fresh reviewer the exported problem and diff without the author's conclusion. Use distinct public agent IDs. For a configured reviewer, `gate audit` with the same task, checkout and head requests a separate budgeted review. Preview with `--dry-run`.
+
+```text
+python LAUNCHER --json gate prepare TASK --checkout PROJECT --head HEAD_SHA
+python LAUNCHER --json gate check TASK --checkout PROJECT --head HEAD_SHA --review REVIEW_JSON --evidence EVIDENCE_JSON
+```
+
+Copy the exported forms before editing. Verify the actual baseline failure, passing head regression, passing suite and artifact for both Linux and Windows. Preserve exact commands, environments and exit codes. Resolve reviewer objections before advancing. Refresh both forms and review after any head change.
+
+On the coordinator, record real maintainer consent with `gate enroll URL --limit 1 --consent REFERENCE`. Use `gate reserve` with the same arguments as `gate check` plus `--external-count N`. Count today's external campaign PRs, including drafts, for that project. The maximum is ten per UTC day. Reserve once, reconcile any prior slot and follow the authorized publication workflow. Use `gate pause URL` to block new slots. These commands leave upstream projects unchanged.
+
+Run `monitor --desktop --inbox PR-Inbox.html` on the signed-in operator PC and inspect `alerts` for current interventions. Check coverage before claiming every authored GitHub PR was reviewed.

@@ -19,6 +19,20 @@ cd oss-sweep
 
 The same repository supplies Codex, Claude Code and Antigravity. Their installers use the same skill and PR guidance.
 
+## Run a multi-PC pilot
+
+Follow [the fleet guide](FLEET.md) to split a GitHub inventory across PCs, reproduce one problem, request a fresh review and check Linux and Windows evidence. Start with a small offline rehearsal from this checkout. The fixture uses local Git commits, simulated model calls and synthetic test evidence.
+
+```sh
+python -m unittest discover -s tests -p test_gate.py -v
+```
+
+- `fleet` assigns each project to one numbered PC. Workers reuse verified Git blobs and [offline bundles](BUNDLE.md) from existing GitHub, GitLab or Codeberg checkouts.
+- [`supervise`](RECOVERY.md) runs bounded batches, waits for allowance resets and isolates uncertain calls after a restart. Use Task Scheduler or a systemd timer to invoke it periodically.
+- `gate prepare` exports a blind review packet. `gate audit` requests a fresh, budgeted review. `gate check` validates supplied evidence and produces a local PR draft.
+- `gate enroll`, `gate reserve` and `gate pause` manage one coordinator's local submission ledger. Enrollment defaults to one reservation per project per UTC day, with a maximum of ten. A separate authorized publisher submits the PR.
+- [`monitor --desktop --inbox PR-Inbox.html`](ALERTS.md) reads your authored GitHub PRs and saves a searchable intervention list.
+
 ## Use it as an agent skill
 
 Install the included workflow for Codex:
@@ -179,7 +193,7 @@ Add `--file path/to/source.py` and `--file tests/test_source.py` when they estab
 - Guided initialization/configuration, non-inference diagnostics and readable summaries with explicit JSON output.
 - Local JSON reports and proposed diffs; exact text-context checks against the selected source snapshot.
 
-This is a proposal-generation prototype. It does not run repository code, apply patches, build wheels, run Unity, submit PRs, implement ChatGPT sign-in, or coordinate volunteers. Reports explicitly record that tests/builds/benchmarks have not run. See [the architecture and roadmap](ARCHITECTURE.md) for those next stages.
+OSS Sweep prepares proposals and checks externally supplied review records. A host agent or isolated CI runner applies changes and runs project tests. Proposal reports retain `not_run` for checks the CLI did not execute. [The roadmap](ARCHITECTURE.md) covers hosted coordination, sandboxed runners and subscription sign-in.
 
 ## Queue and batch work
 
@@ -202,14 +216,14 @@ python -m oss_sweep worker --watch --max-jobs 10 --max-seconds 300 --poll-second
 
 The time bound governs waiting and dispatch. A model request can continue after a connection timeout, so this cannot establish a provider spending deadline.
 
-Provider failures stop a batch, leaving its remaining tasks queued. The worker never retries a failed request automatically.
+Provider failures stop a `worker` batch and leave remaining tasks queued. The ordinary worker makes no automatic retries. The [scheduled supervisor](RECOVERY.md) can defer weekly budget blocks and retry explicit HTTP 429 refusals with separate reservations.
 
 | Queue state | Next step |
 | --- | --- |
 | `queued` | Run `worker`, or use `queue cancel TASK_ID` |
 | `completed` | Review the proposal and its validation requirements |
-| `blocked` / `interrupted` | Check `doctor` and `budget`; fix the pre-inference problem, then explicitly use `queue retry TASK_ID` |
-| `running` | Let the worker finish; if it crashed, use `queue recover TASK_ID` |
+| `blocked` / `interrupted` | Allow scheduled waits to finish. Use `queue retry TASK_ID` for a confirmed pre-inference block after correcting its cause. |
+| `running` | Let live requests finish. The next supervisor isolates its abandoned claims. Use `queue recover TASK_ID` after confirming an ordinary worker crashed. |
 | `failed` / `needs_review` | Inspect artifacts and provider usage; these states never replay automatically |
 
 Recovery changes running work to `needs_review` without dispatching another request. `queue retry` accepts only confirmed pre-inference blocked/interrupted work. Running tasks cannot be cancelled through the queue.
