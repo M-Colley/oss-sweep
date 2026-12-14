@@ -140,8 +140,10 @@ class ProviderTests(unittest.TestCase):
             providers.complete(self.local, "prompt", 10)
 
     def test_transport_errors_are_redacted_and_never_retried(self):
+        http_error = HTTPError("https://secret-test-key.example", 429, "secret-test-key", {}, None)
+        self.addCleanup(http_error.close)
         errors = [
-            HTTPError("https://secret-test-key.example", 429, "secret-test-key", {}, None),
+            http_error,
             URLError("secret-test-key"),
             TimeoutError("secret-test-key"),
         ]

@@ -39,9 +39,9 @@ python LAUNCHER --json issues OWNER/REPO --all
 python LAUNCHER --json issues OWNER/REPO --from-cache --prepare --max-tasks 20
 ```
 
-The first command inventories issues without model calls. The second prepares immutable issue-linked tasks for current-agent review without queueing them. Use their returned task paths with the export/import workflow below. Repository groups and repeated `--exclude` work here too; `--repo-limit` bounds repository selection separately from issue/task counts.
+The first command inventories issues without model calls. The second prepares immutable issue-linked tasks for current-agent review without queueing them. Use their returned task paths with the export/import workflow below. Repository groups and repeated `--exclude` work here too; `--repo-limit` bounds repository selection separately from issue/task counts. Use `issues REPO --skip-linked-prs --dry-run` to check open linked work without preparing tasks or changing local state.
 
-The default inventory is up to 20 open issues per repository. `--all` paginates the repository endpoint beyond the search API's 1,000-result limit, with at most 100 pages per repository per run. Read reported coverage and the next cursor; a page/rate limit or failure is not a complete scan. Resume using the same repository/filter options and `--resume`. Advanced manual cursors are `--start-page` and `--start-offset`.
+The default inventory is up to 20 open issues per repository. `--all` paginates the repository endpoint beyond the search API's 1,000-result limit, with at most 100 pages per repository per run. Read reported coverage and the next cursor; a page/rate limit or failure is not a complete scan. Add `--newest-first` to start a bounded scan with recently created issues. Resume using the same repository, filters and order and add `--resume`. Advanced manual cursors are `--start-page` and `--start-offset`.
 
 Select `--state open|closed|all`, repeat `--label` for labels that must all match, or repeat `--issue N` for specific issue numbers. Issue bodies and discussion excerpts are bounded. Preparation includes up to three comments by default; `--comments` accepts at most five, and `--file` can supply relevant source/test paths.
 
@@ -141,7 +141,7 @@ Verdicts, first match wins:
 - `added_lines`: a warning or failure annotation falls on a line the pull request added.
 - `also_fails_on_base`: the same check, or the same check in another matrix variant, failed on a recent base commit.
 - `unchanged_lines_only`: every counted annotation is a warning, at least one is on a line the pull request did not add, and none is on an added line.
-- `only_on_pr`: the same check, or a matrix variant of it, completed without failing on a recent base commit.
+- `only_on_pr`: the same check, or a matrix variant of it, reported success on a recent base commit.
 - `workflow_fails_on_base`: only a check of the same workflow matched, and it failed on a recent base commit.
 - `no_baseline`: none of the above applies. Read the log.
 
@@ -149,7 +149,7 @@ Limits:
 
 - Line intersection applies to lint, format and type checks. A test failure can land on an unchanged line that the pull request's source change broke.
 - Annotations on the path `.github` or an empty path, and notice-level annotations, are counted and never used as evidence.
-- Base comparison uses the latest results among the last 5 commits of the base branch.
+- Base comparison uses successful and failed results among the last 5 commits of the base branch.
 - `also_fails_on_base` and `workflow_fails_on_base` do not show that the pull request added no new failure, so compare details before dismissing.
 - GitHub Actions keeps at most 10 annotations of each level per step. `possibly_truncated` marks runs at that limit, and such runs never get `unchanged_lines_only`.
 - Files without a patch in the diff cannot be classified by line.

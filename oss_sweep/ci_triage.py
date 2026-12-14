@@ -142,7 +142,12 @@ def _diff(fetch, repo, number, warnings):
 
 
 def _is_failing_run(run):
-    return run.get("status") == "completed" and run.get("conclusion") in FAILING_CONCLUSIONS
+    conclusion = run.get("conclusion")
+    return (
+        run.get("status") == "completed"
+        and isinstance(conclusion, str)
+        and conclusion in FAILING_CONCLUSIONS
+    )
 
 
 def classify_annotation(annotation, changed, unknown):
@@ -188,7 +193,7 @@ def _verdict(counts, evidence, truncated, match, conclusion, failing):
     if (evidence and not truncated and all(level == "warning" and cls in ("unchanged", "outside") for cls, level in evidence)
             and any(cls == "unchanged" for cls, _ in evidence)):
         return "unchanged_lines_only"
-    if match in ("exact", "matrix_variant") and conclusion is not None:
+    if match in ("exact", "matrix_variant") and conclusion == "success":
         return "only_on_pr"
     if match == "workflow" and failing:
         return "workflow_fails_on_base"
@@ -249,8 +254,13 @@ def _completed(items, name_key, value_key, values=None):
     results = {}
     for item in items:
         name, value = item.get(name_key), item.get(value_key)
-        done = item.get("status") == "completed" if values is None else value in values
-        if isinstance(name, str) and isinstance(value, str) and done:
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        if values is None:
+            done = item.get("status") == "completed" and (value == "success" or value in FAILING_CONCLUSIONS)
+        else:
+            done = value in values
+        if done:
             results.setdefault(name, []).append(value)
     return results
 
@@ -293,8 +303,10 @@ def triage_pr(repo, number, fetch):
     """Classify every failing check of one pull request."""
     warnings = []
     pr = fetch(f"repos/{repo}/pulls/{number}", {})
-    head = (pr.get("head") or {}).get("sha") if isinstance(pr, dict) else None
-    base_ref = (pr.get("base") or {}).get("ref") if isinstance(pr, dict) else None
+    head_metadata = pr.get("head") if isinstance(pr, dict) else None
+    base_metadata = pr.get("base") if isinstance(pr, dict) else None
+    head = head_metadata.get("sha") if isinstance(head_metadata, dict) else None
+    base_ref = base_metadata.get("ref") if isinstance(base_metadata, dict) else None
     if not isinstance(head, str) or not _SHA.fullmatch(head) or not isinstance(base_ref, str) or not base_ref:
         raise GitHubError(f"GitHub returned an unexpected pull request for {repo}#{number}.")
     changed, unknown = _diff(fetch, repo, number, warnings)
@@ -302,7 +314,10 @@ def triage_pr(repo, number, fetch):
     head_runs = _pages(fetch, head_path + "/check-runs", {"filter": "latest"}, "check_runs", CHECK_PAGES, warnings)
     head_statuses = _pages(fetch, head_path + "/status", {}, "statuses", CHECK_PAGES, warnings)
     failing_runs = [run for run in head_runs if _is_failing_run(run) and isinstance(run.get("name"), str)]
-    failing_statuses = [item for item in head_statuses if item.get("state") in FAILING_STATES and isinstance(item.get("context"), str)]
+    failing_statuses = [
+        item for item in head_statuses
+        if isinstance(item.get("state"), str) and item["state"] in FAILING_STATES and isinstance(item.get("context"), str)
+    ]
     base_sha, run_base, status_base = _base_lookup(
         fetch, repo, base_ref, [run["name"] for run in failing_runs], [item["context"] for item in failing_statuses], warnings)
     failing = []

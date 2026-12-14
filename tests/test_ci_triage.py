@@ -246,6 +246,22 @@ class BaseLookupTests(unittest.TestCase):
         self.assertEqual((item["base_commit"], item["verdict"]), (older, "only_on_pr"))
         self.assertEqual(report(fake)["base"]["sha"], BASE_SHA)
 
+    def test_cancelled_neutral_and_skipped_runs_do_not_establish_a_passing_baseline(self):
+        for conclusion in ("cancelled", "neutral", "skipped"):
+            with self.subTest(conclusion=conclusion):
+                fake = FakeGitHub(head_runs=[run("t")], base_runs=[run("t", conclusion)])
+                item = self.one(fake)
+                self.assertEqual((item["base_match"], item["verdict"]), (None, "no_baseline"))
+
+    def test_older_success_is_still_considered_after_a_cancelled_base_run(self):
+        older = "c" * 40
+        fake = FakeGitHub(
+            head_runs=[run("t")],
+            history=[(BASE_SHA, [run("t", "cancelled")], []), (older, [run("t", "success")], [])],
+        )
+        item = self.one(fake)
+        self.assertEqual((item["base_commit"], item["verdict"]), (older, "only_on_pr"))
+
     def test_stops_when_resolved(self):
         fake = FakeGitHub(head_runs=[run("t")], history=[(BASE_SHA, [run("t")], []), ("c" * 40, [run("t", "success")], [])])
         report(fake)
@@ -324,6 +340,20 @@ class ErrorTests(unittest.TestCase):
         result = ci_triage.triage(["x/y#1", f"{REPO}#7"], fetch)
         self.assertEqual(result["reports"][0], {"pr": "x/y#1", "error": "boom"})
         self.assertEqual(len(result["reports"][1]["failing"]), 1)
+
+    def test_malformed_nested_metadata_does_not_interrupt_the_batch(self):
+        good = FakeGitHub(head_runs=[run("t")])
+        for fields in (
+            {"head": ["invalid"], "base": {"ref": "main"}},
+            {"head": {"sha": HEAD}, "base": "invalid"},
+        ):
+            with self.subTest(fields=fields):
+                def fetch(path, params):
+                    return fields if path == "repos/x/y/pulls/1" else good(path, params)
+
+                result = ci_triage.triage(["x/y#1", f"{REPO}#7"], fetch)
+                self.assertIn("unexpected pull request", result["reports"][0]["error"])
+                self.assertEqual(len(result["reports"][1]["failing"]), 1)
 
     def test_gh_missing(self):
         with patch("oss_sweep.ci_triage.subprocess.run", side_effect=FileNotFoundError), self.assertRaises(GitHubError) as context:

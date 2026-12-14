@@ -119,6 +119,15 @@ Replace the example names with your chosen projects. A text import contains one 
 
 See [examples/repositories.txt](examples/repositories.txt) for a small import example.
 
+Add persistent exclusions to the configuration file selected by `--config`. Use a repository name or GitHub URL to exclude one project, or `OWNER/*` to exclude every repository owned by an account or organization.
+
+```toml
+[repositories]
+exclude = ["example-org/example-project", "another-org/*"]
+```
+
+`prepare`, `issues`, and `upgrade-libs` apply these exclusions to explicit repositories and saved groups before counting the repository limit. Use `--exclude` to add exclusions for one invocation. Discovery saves the full candidate group, including repositories found with `--starred-by`. Task selection leaves that group intact.
+
 The shareable list lives in `oss-sweep-repos.json` beside your configuration path. Use global `--repos-file PATH` to choose another list. Repository selection does not require initialization, a model, or an API key.
 
 Save a bounded search directly into a group:
@@ -136,6 +145,17 @@ python -m oss_sweep discover --starred-by USER --limit 100 --group starred
 ```
 
 Starred discovery lists active public repositories in reverse order of when the user starred them and skips forks. When a limit stops the listing, resume with the reported `--start-page` and `--start-offset` for the same user. Star changes can shift those positions between runs. Saving adds memberships to the group. Use a separate `--repos-file` or save to `--out` for additional batches once a registry reaches its 1,000-repository capacity. Check licenses, contribution policies and any maintainer opt-outs before selecting issues.
+
+## Check a pull request limit
+
+```powershell
+python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 5 --json
+python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 10 --since 2026-12-01T18:00:00Z --json
+```
+
+The command reads the repository's pull requests in creation order and counts drafts, closed PRs and merged PRs from the requested author. The default window is the current UTC date. Pass `--since YYYY-MM-DD` to count from that date's UTC midnight, or supply a timestamp with seconds and a `Z` or `+00:00` suffix. The selected start and the check's UTC start time are inclusive. When both a daily and a campaign cap apply, run both checks.
+
+The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots.
 
 ## Scan issues and prepare fixes
 
@@ -161,21 +181,45 @@ python -m oss_sweep issues OWNER/REPO --state open --label bug --label packaging
 
 `--repo-limit` caps selected repositories separately from task counts. `--state` accepts `open`, `closed` or `all`; repeated `--label` filters require all labels to match. Repeat `--issue N` to select issue numbers directly. Issue bodies and comments are bounded; preparation includes up to three comments by default, configurable with `--comments` up to five. Add `--file path/to/source.py` and `--file tests/test_source.py` when relevant context is missing.
 
-Pages are checkpointed in a local SQLite catalog under the selected state directory. When coverage is partial, repeat the command with its same selection/filter options and `--resume`. Manual cursors use `--start-page` (default 1) and `--start-offset` (default 0). `--max-pages` can lower the per-run bound, up to 100. Rate limits or interrupted scans leave explicit partial coverage instead of claiming completion. Set `GITHUB_TOKEN` or `GH_TOKEN` for larger public scans within GitHub's rate limits.
+Use `issues OWNER/REPO --newest-first --limit 20` to start with the most recently created GitHub issues. Cached batches and bounded link checks prioritize higher issue numbers with the same flag.
+
+Pages are checkpointed in a local SQLite catalog under the selected state directory. When coverage is partial, repeat the command with the same selection, filters and order and add `--resume`. Manual cursors use `--start-page` (default 1) and `--start-offset` (default 0). `--max-pages` can lower the per-run bound, up to 100. A rate limit stops the batch. After GitHub's indicated delay, the reported next command retries the original selection and filters. Set `GITHUB_TOKEN` or `GH_TOKEN` for larger public scans within GitHub's rate limits.
 
 Issue inventories and preparation reports show the assignment status from GitHub or the cached record. The JSON `assignees` field includes the total and up to ten public logins. A total of zero means the issue was unassigned when read. A `null` field means the assignment is unknown, including older cache records without this information.
 
-Add `--skip-assigned` to an inventory to show issues with a known unassigned status. The same flag filters issues before taking a source snapshot or queuing a task. Skips leave task slots available. Live scans use the assignment from the inventory response. Cached runs recheck current issue state, labels and assignees, with five lookups per `--max-tasks` slot and a cap of 1,000 per invocation. When the cache lookup budget is exhausted, use the commands in `assignment_checks.continuations` to check later issues.
+Add `--skip-assigned` to an inventory to show issues with a known unassigned status. The same flag filters issues before taking a source snapshot or queuing a task. Issues excluded by assignment leave task slots available. Live scans use the assignment from the inventory response. Cached runs recheck current issue state, labels and assignees, with five lookups per `--max-tasks` slot and a cap of 1,000 per invocation. When the cache lookup budget is exhausted, use the commands in `assignment_checks.continuations` to check later issues.
 
 `--from-cache` considers all matching local issue records without enumeration HTTP calls; the live scan's `--limit` does not truncate this cached preparation. New task preparation re-fetches current issue state/labels and can read comments/source, skipping issues that no longer match. This is not a fully offline preparation mode.
 
+Add `--skip-linked-prs` to an inventory to list only issues where the check did not find an open linked PR. Combine it with `--prepare` or `--enqueue` to apply the same check before saving a task. In standalone screening, `--max-tasks` bounds issue checks across repositories. The report identifies skipped, failed and deferred checks separately. The check recognizes closing links and same-repository timeline references that claim the work in the current PR description or title. Examples include `solving #4` in the description and `Fix deferred input batching (#4)` in the title. It also checks PR links that GitHub resolves in the issue description and the ten newest comments. An open PR in the same repository qualifies when the description proposes it as a fix or its author is the issue reporter. A visible comment qualifies when it contains a standalone PR announcement and its author opened the PR. The lookup checks at most five distinct PRs from the description and comments combined. When there is no open linked PR, the report includes the newest merged claim found in those timeline references, with its target branch and merge time. The issue remains available for review in both modes. Check whether the merge addressed the problem on the current branch. Review ordinary mentions, PR comments, and other possible overlap manually before publishing.
+
+The check uses `GITHUB_TOKEN` or `GH_TOKEN` and counts each issue checked toward `--max-tasks`. It reads up to three pages of timeline references per issue. The report includes one linked open PR for each issue skipped. When work is deferred, the report gives a cached continuation command that starts after the last attempt. A failed or incomplete lookup leaves the issue available for a later retry by issue number. When both filters are enabled, the assignment check runs first.
+
 Repeated `--prepare` batches skip previously prepared issues, advancing to later work. `--enqueue` can reuse and queue prepared tasks that have not yet been enqueued without rebuilding their source context. Such tasks keep their original issue/source snapshot; a comment update does not automatically create another job. Use `--refresh` explicitly to regenerate context and pin source again.
+
+`prepare`, `issues --prepare`, `issues --enqueue`, and `upgrade-libs` use each repository's default branch for source. Pass `--base-branch dev` when the project requires work against `dev`. The task records the requested branch and its pinned commit. Use `--refresh` when changing the branch for an already prepared issue.
 
 Preparation failures are recorded separately and skipped in later batches, so one unresolved failure cannot keep other issues out of the batch. Retry deliberately with `issues OWNER/REPO --issue N --prepare --refresh`, replacing `N` with the affected issue number. The same refresh flag regenerates previously prepared work; older queued snapshots remain unchanged.
 
-`--max-tasks` defaults to 20 across the entire invocation and bounds new or reusable tasks not already enqueued. `--enqueue` implies preparation; previously queued work is not automatically replayed. `--out PATH` selects the scan manifest, with coverage and prepared task paths. `--dry-run` saves no manifest/task files and updates neither issue catalog nor queue, while still allowing evidence reads.
+`--max-tasks` defaults to 20 across the entire invocation. It bounds preparation attempts, including open PR checks when `--skip-linked-prs` is set. `--enqueue` implies preparation; previously queued work is not automatically replayed. `--out PATH` selects the scan manifest, with coverage and prepared task paths. `--dry-run` saves no manifest/task files and updates neither issue catalog nor queue, while still allowing evidence reads.
 
 Issue lists include questions, feature requests, blocked work and reports already addressed elsewhere. Related PRs and upstream dependencies still need host-agent triage; the CLI does not verify all PRs automatically. If context or evidence is insufficient, return an empty diff and explain the gap. The CLI does not apply fixes, execute project tests or post PRs. When requested, the host agent can implement a focused fix in an authorized checkout and run actual project checks before preparing a contribution.
+
+## Read feedback on previous pull requests
+
+Before starting work in a repository, review conversation comments, submitted reviews, and inline review comments on pull requests from the contributing account.
+
+```powershell
+python -m oss_sweep pr-feedback OWNER/REPO --author LOGIN
+python -m oss_sweep --json pr-feedback OWNER/REPO --author LOGIN --limit 10 --page 2 --max-pages 3
+python -m oss_sweep pr-feedback OWNER/REPO --author LOGIN --pull-request 75 --pull-request 76
+```
+
+GitHub search selects pull requests in every state by update time. `--limit` sets the number of pull requests per search page and defaults to five. Use the reported next search page with the same limit. GitHub can lag recent updates and caps search at 1,000 results.
+
+Use `--pull-request NUMBER` to read a known PR directly before GitHub has indexed it. Repeat the option for up to 20 distinct PRs. Each PR must belong to the requested repository and author. The result covers the selected numbers.
+
+The command reads each feedback source in GitHub's order and follows pagination within the `--max-pages` bound, which defaults to two pages of 50 entries per source and pull request. Each invocation uses at most 50 requests and stops on GitHub HTTP 403 or 429. Bodies are capped at 1,500 characters. Partial reads report missing pages, shortened entries, or request failures and exit with status 2. Use the entry links for full discussions. The command needs no local configuration and makes only GitHub reads.
 
 ## Plan library upgrades
 

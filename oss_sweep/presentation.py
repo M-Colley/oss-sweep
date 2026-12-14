@@ -222,6 +222,8 @@ def _campaign_lines(data):
             label += " | " + _text(task["kind"]).replace("-", " ")
         if task.get("target"):
             label += " | target " + _text(task["target"], 80)
+        if task.get("base_branch"):
+            label += " | base branch " + _text(task["base_branch"], 255)
         lines.append(f"{index}. {label}")
         lines += _manifest_lines(task.get("files", []))
         if task.get("task"):
@@ -265,6 +267,62 @@ def _campaign_lines(data):
         lines.append("No repositories selected. Add a group entry or supply explicit repositories.")
     lines.append("No repository code, builds, tests, or benchmarks were run.")
     lines.append(_next(data, _CLI + " queue" if queued and not preview else _CLI + " upgrade-libs --help"))
+    return lines
+
+
+def _pr_feedback(data):
+    coverage = "complete" if data["complete"] else "partial"
+    requests = data["requests"]
+    lines = [f"PR feedback for {data['author']} in {data['repository']} ({coverage})",
+             f"GitHub requests used {requests['used']} of {requests['limit']}."]
+    if requests["stop_reason"]:
+        lines.append(requests["stop_reason"])
+    if "selection" in data:
+        selection = data["selection"]
+        numbers = ", ".join(f"#{number}" for number in selection["numbers"])
+        lines.append(f"Selected pull requests {numbers}.")
+        for failure in selection["errors"]:
+            lines.append(f"#{failure['number']} could not be read. {_text(failure['error'])}")
+    else:
+        search = data["search"]
+        if "error" in search:
+            lines.append("GitHub search did not return a page.")
+            return lines
+        lines.append(f"Search page {search['page']} reports {search['total_matches']} matching pull requests.")
+        lines.append(search["coverage"])
+        if search["incomplete_results"]:
+            lines.append("GitHub reported incomplete search results.")
+        if search["next_page"] is not None:
+            lines.append(f"Read the next search page with --page {search['next_page']} and the same --limit.")
+        elif search["total_matches"] > search["cap"]:
+            lines.append("GitHub's search cap leaves some pull requests outside this read.")
+    for pr in data["pull_requests"]:
+        state = "merged" if pr["merged"] else pr["state"]
+        lines.append(f"#{pr['number']} {pr['title']} ({state}) {pr['url']}")
+        if pr["title_truncated"]:
+            lines.append("  The title is shortened. Open the pull request for the full text.")
+        for name, source in pr["feedback"].items():
+            if "unread" in source:
+                lines.append(f"  {name.capitalize()} unread.")
+                continue
+            label = "read" if source["complete"] else "partially read"
+            lines.append(f"  {name.capitalize()} {label}, {len(source['items'])} entries")
+            if "error" in source:
+                lines.append("    " + _text(source["error"]))
+            elif source["next_page"] is not None:
+                lines.append("    More pages remain. Increase --max-pages or open the pull request.")
+            for item in source["items"][:_LIST_LIMIT]:
+                author = item.get("author") or "Unknown author"
+                state = " [" + item["state"] + "]" if "state" in item else ""
+                path = " (" + item["path"] + ")" if "path" in item else ""
+                stamp = item.get("submitted_at") or item.get("created_at")
+                lines.append(f"    {author}{state}{path} {stamp} {item['url']}")
+                if item["body"]:
+                    lines.append("      " + item["body"])
+                if item["body_truncated"] or item.get("path_truncated"):
+                    lines.append("      Text shortened. Open the entry to read it in full.")
+            if len(source["items"]) > _LIST_LIMIT:
+                lines.append("    Use --json for the remaining fetched entries.")
     return lines
 
 
@@ -318,6 +376,8 @@ def render(data: dict) -> str:
         if len(alerts) > 50:
             lines.append("Use --json to see every alert.")
         lines.extend(_text(error) for error in data.get("errors", []))
+    elif status == "pr_feedback_checked":
+        lines = _pr_feedback(data)
     elif status == "ci_triage":
         lines = _ci_triage_lines(data)
     elif status == "skill_installed":
@@ -366,6 +426,8 @@ def render(data: dict) -> str:
         lines.append(_next(data, _CLI + " doctor"))
     elif status == "task_prepared":
         lines = ["Task prepared for " + _text(data.get("repository")) + "."]
+        if data.get("base_branch"):
+            lines.append("Base branch " + _text(data["base_branch"], 255))
         if data.get("target"):
             lines.append("Target: " + _text(data["target"]))
         files = data.get("files", [])
@@ -408,6 +470,21 @@ def render(data: dict) -> str:
         missing_config = (("config" in lowered or ".toml" in lowered) and any(word in lowered for word in ("missing", "no such file", "not found"))) or bool(re.search(r"\bno (?:worker )?configuration\b", lowered))
         command = _CLI + (" budget" if "budget exceeded" in lowered else " init" if missing_config else " doctor")
         lines.append(_next(data, command))
+    elif status == "pr_limit_checked":
+        author = _text(data.get("author"), 39)
+        repo = _text(data.get("repository"), 140)
+        opened = _number(data.get("opened", 0))
+        limit = _number(data.get("limit", 0))
+        remaining = _number(data.get("remaining", 0))
+        if "since" in data:
+            since = _text(data["since"], 20)
+            through = _text(data["through"], 20)
+            lines = [f"{author} opened {opened} pull requests in {repo} from {since} through {through}.",
+                     f"{remaining} remaining under the limit of {limit} for this window."]
+        else:
+            day = _text(data.get("utc_date"), 10)
+            lines = [f"Pull requests opened by {author} in {repo} on {day} UTC: {opened}.",
+                     f"{remaining} remaining under the daily limit of {limit}."]
     elif status == "repos_list":
         groups = data.get("groups", {})
         total = sum(len(repositories) for repositories in groups.values() if isinstance(repositories, list))
@@ -443,12 +520,20 @@ def render(data: dict) -> str:
     elif status in ("issues_scanned", "issues_prepared"):
         lines = ["GitHub issue inventory" + (" and task preparation" if status == "issues_prepared" else "") + ". Zero model calls."]
         lines.append(f"Issues read: {_number(data.get('issues_seen', 0))}; task(s) in this batch: {len(data.get('tasks', []))}.")
+        if data.get("rate_limited"):
+            lines.append("The scan stopped at GitHub's rate limit. Retry when the limit resets.")
         checks = data.get("assignment_checks", {})
+        screening = data.get("link_screened")
         if data.get("deferred_issues"):
             if checks.get("continuations"):
                 lines.append(f"Deferred by the cached assignment check limit: {_number(data['deferred_issues'])}.")
+            elif screening:
+                lines.append(f"Deferred by the link-check limit: {_number(data['deferred_issues'])}.")
             else:
                 lines.append(f"Deferred by the preparation limit: {_number(data['deferred_issues'])}. Prepare another batch from the cache when ready.")
+            resume_key = "link_screen_resume_command" if screening else "preparation_resume_command"
+            if data.get(resume_key):
+                lines.append("  Continue with " + _text(data[resume_key], 2000))
         if data.get("skip_assigned"):
             lines.append("Assignment filter enabled. Eligible issues have a known unassigned status.")
         if checks:
@@ -459,6 +544,8 @@ def render(data: dict) -> str:
             lines.append(_text(scan.get("repository")) + f": {_number(scan.get('returned', 0))} issue(s); " +
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
             lines.append("  Coverage: " + _text(scan.get("coverage", ""), 1000))
+            if data.get("link_screened"):
+                lines.append(f"  No open linked PR found for {len(scan.get('issues', []))} issue(s).")
             for issue in scan.get("issues", [])[:5]:
                 lines.append("  #" + _number(issue.get("number")) + " " + _text(issue.get("title"), 160) +
                              " | " + _assignee_status(issue.get("assignees")))
@@ -470,6 +557,8 @@ def render(data: dict) -> str:
             lines.append(_text(item.get("repository")) + " #" + _number(item.get("issue")) +
                          (" | reused task " if item.get("reused") else " | task ") + _text(item.get("task_id")) +
                          " | " + _assignee_status(item.get("assignees")))
+            if item.get("base_branch"):
+                lines.append("  Base branch " + _text(item["base_branch"], 255))
             lines += _path(item, "task", "  Task file")
             if not item.get("comments_complete"):
                 lines.append("  Discussion context is partial; read the remaining comments before a handoff.")
@@ -477,6 +566,20 @@ def render(data: dict) -> str:
             lines.append("Additional task paths are in the manifest and --json output.")
         if data.get("skipped"):
             lines.append(f"Reused/skipped existing or out-of-scope work: {len(data['skipped'])}; details are in the manifest or --json output.")
+            for item in data["skipped"][:_LIST_LIMIT]:
+                if "requested_base_branch" in item:
+                    lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " " + _text(item["reason"]))
+            linked = [item for item in data["skipped"] if item.get("pull_request")]
+            for item in linked[:_LIST_LIMIT]:
+                lines.append("  Skipped " + _text(item["repository"]) + " #" + _number(item["issue"]) +
+                             " because GitHub linked the open PR " + _text(item["pull_request"]) + ".")
+        merged = data.get("merged_pull_requests", [])
+        if merged:
+            lines.append("Merged PRs claim work on " + _number(len(merged)) + " issue(s). Verify the current behavior before starting a patch.")
+            for item in merged[:_LIST_LIMIT]:
+                lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " | " +
+                             _text(item["pull_request"]) + " merged into " + _text(item["base_branch"]) +
+                             " on " + _text(item["merged_at"][:10]) + ".")
         for failure in data.get("failures", [])[:_LIST_LIMIT]:
             lines.append("Could not prepare/read " + _text(failure.get("repository")) +
                          (" #" + _number(failure["issue"]) if "issue" in failure else "") + ": " + _text(failure.get("error")))
