@@ -164,7 +164,7 @@ python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 10 --since 2026-12
 
 The command reads the repository's pull requests in creation order and counts drafts, closed PRs and merged PRs from the requested author. The default window is the current UTC date. Pass `--since YYYY-MM-DD` to count from that date's UTC midnight, or supply a timestamp with seconds and a `Z` or `+00:00` suffix. The selected start and the check's UTC start time are inclusive. When both a daily and a campaign cap apply, run both checks.
 
-The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots.
+The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots. The count includes PRs opened from `gate reserve` slots. Subtract those before you pass the count to `gate reserve --external-count`, because the gate already counts its own reservations.
 
 ## Scan issues and prepare fixes
 

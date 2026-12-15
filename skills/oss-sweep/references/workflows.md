@@ -128,7 +128,7 @@ python LAUNCHER --json gate check TASK --checkout PROJECT --head HEAD_SHA --revi
 
 Copy the exported forms before editing. Verify the actual baseline failure, passing head regression, passing suite and artifact for both Linux and Windows. Preserve exact commands, environments and exit codes. Resolve reviewer objections before advancing. Refresh both forms and review after any head change.
 
-On the coordinator, record real maintainer consent with `gate enroll URL --limit 1 --consent REFERENCE`. Use `gate reserve` with the same arguments as `gate check` plus `--external-count N`. Count today's external campaign PRs, including drafts, for that project. The maximum is ten per UTC day. Reserve once, reconcile any prior slot and follow the authorized publication workflow. Use `gate pause URL` to block new slots. These commands leave upstream projects unchanged.
+On the coordinator, record real maintainer consent with `gate enroll URL --limit 1 --consent REFERENCE`. Use `gate reserve` with the same arguments as `gate check` plus `--external-count N`. Count today's external campaign PRs, including drafts, for that project. `pr-limit` also counts PRs opened from this ledger's reservations, so subtract those before you pass its count. The maximum is ten per UTC day. Reserve once, reconcile any prior slot and follow the authorized publication workflow. Use `gate pause URL` to block new slots. These commands leave upstream projects unchanged.
 
 Run `monitor --desktop --inbox PR-Inbox.html` on the signed-in operator PC and inspect `alerts` for current interventions. Check coverage before claiming every authored GitHub PR was reviewed.
 
