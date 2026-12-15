@@ -19,7 +19,7 @@ from uuid import uuid4
 
 from .budget import BudgetLedger
 from .config import DEFAULT_CONFIG, load_config, update_config
-from .github import GitHubClient, GitHubError, GitHubRateLimitError, validate_base_branch
+from .github import GitHubClient, GitHubError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT, validate_base_branch
 from . import providers
 from .proposals import check_diff, parse_proposal
 from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, task_id, validate_task
@@ -487,6 +487,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             raise ValueError("Use --base-branch with --prepare or --enqueue")
         validate_base_branch(args.base_branch)
     branch_args = ["--base-branch", args.base_branch] if args.base_branch is not None else []
+    if args.include_pr_title_references and not args.skip_linked_prs:
+        raise ValueError("Use --include-pr-title-references with --skip-linked-prs")
     screen_links = args.skip_linked_prs and not prepare_tasks
     screen_only = screen_assignments or screen_links
     if args.after_issue and not (args.from_cache and (prepare_tasks or screen_only)):
@@ -523,6 +525,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     if not args.dry_run:
         client = CachedSource(client, state / "source.sqlite3")
     scans, events, skipped, failures, merged_prs = [], [], [], [], []
+    pr_references = []
     slots, deferred = args.max_tasks, 0
     last_link_check = None
     link_deferred = False
@@ -538,12 +541,15 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         work_args.append("--skip-assigned")
     if args.skip_linked_prs:
         work_args.append("--skip-linked-prs")
+    if args.include_pr_title_references:
+        work_args.append("--include-pr-title-references")
     if args.refresh:
         work_args += ["--refresh"]
     for path in args.file:
         work_args += ["--file", path]
     for repository in repositories:
         current_issue = None
+        open_pr_titles = None
         try:
             scope = IssueCatalog.scope(repository, args.state, labels, newest_first=args.newest_first)
             checkpoint = catalog.checkpoint(scope) if catalog else None
@@ -670,7 +676,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                         if args.skip_assigned:
                             last_link_check = f"{repository}#{number}"
                         try:
-                            linked_pr, merged_pr = client.linked_work_pull_requests(repository, number)
+                            linked_pr, merged_pr, references = client.issue_pull_request_links(repository, number)
                         except GitHubRateLimitError:
                             raise
                         except (GitHubError, ValueError) as error:
@@ -685,6 +691,25 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                             merged_prs.append({"repository": repository, "issue": number,
                                                "pull_request": merged_pr["url"], "base_branch": merged_pr["base_branch"],
                                                "merged_at": merged_pr["merged_at"]})
+                        if args.include_pr_title_references:
+                            if open_pr_titles is None:
+                                try:
+                                    open_pr_titles = client.open_pull_request_title_references(repository)
+                                except GitHubRateLimitError:
+                                    raise
+                                except GitHubError as error:
+                                    open_pr_titles = {}
+                                    failures.append({"repository": repository,
+                                                     "error": f"Could not check open pull request titles: {error}"})
+                            known_references = {reference["url"].casefold() for reference in references}
+                            title_references = [reference for reference in open_pr_titles.get(number, [])
+                                                if reference["url"].casefold() not in known_references]
+                            references = [*references, *title_references]
+                        for reference in references:
+                            details = {key: reference[key] for key in ("state", "base_branch", "merged_at", "source")
+                                       if key in reference}
+                            pr_references.append({"repository": repository, "issue": number,
+                                                  "pull_request": reference["url"], **details})
                     if screen_only:
                         scan["issues"].append({**{key: record[key] for key in issue_fields},
                                                "assignees": assignees})
@@ -754,7 +779,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     if args.dry_run or rate_limited:
         next_arguments = command_prefix + ["issues", *repositories, "--repo-limit", str(args.repo_limit), "--state", args.state,
                                            "--max-tasks", str(args.max_tasks), "--comments", str(args.comments), *order_args, *branch_args]
-        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_assigned", "skip_linked_prs"):
+        for name in ("all", "prepare", "enqueue", "from_cache", "resume", "refresh", "skip_assigned",
+                     "skip_linked_prs", "include_pr_title_references"):
             if getattr(args, name):
                 next_arguments += ["--" + name.replace("_", "-")]
         if not args.all:
@@ -800,6 +826,13 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
               "issues_seen": sum(scan["returned"] for scan in scans), "dry_run": args.dry_run,
               "queued": args.enqueue and not args.dry_run, "calls_made": 0, "using_default_limits": using_default_limits,
               "next_command": _command_text(next_arguments)}
+    if args.skip_linked_prs:
+        result["pull_request_references"] = pr_references
+    if args.include_pr_title_references:
+        result["pull_request_title_coverage"] = (
+            f"Title advisory checks up to {PR_TITLE_SCAN_LIMIT} of the most recently updated open pull requests "
+            "per repository with an issue eligible for review."
+        )
     if args.skip_assigned:
         result["skip_assigned"] = True
     if check_assignments:
@@ -1148,6 +1181,9 @@ def _parser():
                         help="Skip issues that are assigned or have unknown assignment status")
     issues.add_argument("--skip-linked-prs", action="store_true",
                         help="Skip issues with an open pull request linked to the work (requires GITHUB_TOKEN or GH_TOKEN)")
+    issues.add_argument("--include-pr-title-references", action="store_true",
+                        help="With --skip-linked-prs, show issue mentions from up to "
+                             f"{PR_TITLE_SCAN_LIMIT} recently updated open PR titles per repository")
     issues.add_argument("--max-tasks", type=int, default=20,
                         help="Maximum preparation attempts or standalone link checks across repositories (1–1000)")
     issues.add_argument("--comments", type=int, default=3, help="Include up to this many comments per prepared issue (0–5)")

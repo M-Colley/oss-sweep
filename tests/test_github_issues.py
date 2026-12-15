@@ -130,13 +130,26 @@ class GitHubIssuesTests(unittest.TestCase):
             self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["after"], "next-page")
 
-    def test_issue_description_checks_a_reporters_open_pr(self):
+    def test_reporters_plain_issue_description_link_is_advisory(self):
         client = GitHubClient()
-        body = f"<p>{pull_reference(12)} compares the centroid channels and returns the expected result.</p>"
+        body = f"<p>On {pull_reference(12)}, the original error still occurs with the feature disabled.</p>"
         with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body, reporter="Writer")):
             with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
-                self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7),
-                                 f"https://github.com/{REPOSITORY}/pull/12")
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                    {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/12"},
+                ]))
+            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+
+    def test_matching_author_comment_claim_overrides_a_description_reference(self):
+        client = GitHubClient()
+        body = f"<p>See {pull_reference(12)} for comparison.</p>"
+        comments = [rendered_comment(f"<p>I submitted a pull request: {pull_reference(12)}.</p>", author="Writer")]
+        response = pull_request_link_response(body=body, reporter="Writer", comments=comments)
+        with patch.object(client, "_request_json", return_value=response):
+            with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (
+                    f"https://github.com/{REPOSITORY}/pull/12", None, [],
+                ))
             get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
 
     def test_issue_description_checks_an_explicit_proposed_fix_by_another_author(self):
@@ -304,6 +317,54 @@ class GitHubIssuesTests(unittest.TestCase):
                 "state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/19",
                 "base_branch": "develop", "merged_at": STAMP,
             }))
+
+    def test_visible_open_and_merged_references_are_deduplicated_across_pages(self):
+        client = GitHubClient()
+        link = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
+        body = f"<p>Regression test for issue {link}</p>"
+        opened = cross_reference(body, 18)
+        merged = cross_reference(body, 19, "MERGED", base_branch="dev", merged_at=STAMP)
+        invalid_url = cross_reference(body, 20, "MERGED", merged_at=STAMP)
+        invalid_url["source"]["url"] += "?invalid"
+        first = pull_request_link_response(timeline=[opened, merged], next_cursor="more")
+        second = pull_request_link_response(timeline=[
+            opened,
+            invalid_url,
+            cross_reference(f"<blockquote>{body}</blockquote>", 21),
+            cross_reference(f"<p><code>{link}</code></p>", 22),
+            cross_reference(f"<p><del>{link}</del></p>", 23),
+            cross_reference(body, 24, "CLOSED"),
+            cross_reference(body, 25, repository="other/project"),
+            cross_reference(body.replace("/issues/7", "/issues/70"), 26),
+            cross_reference("<p>Regression test for issue #7</p>", 27),
+            cross_reference(f"<!-- {body} -->", 28),
+        ])
+        with patch.object(client, "_request_json", side_effect=[first, second]) as query:
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/18"},
+                {"state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/19",
+                 "base_branch": "dev", "merged_at": STAMP},
+            ]))
+            self.assertEqual([call.kwargs["payload"]["variables"]["after"] for call in query.call_args_list],
+                             [None, "more"])
+        with patch.object(client, "_request_json", side_effect=[first, second]):
+            self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7), (None, None))
+
+    def test_confirmed_claims_take_precedence_over_visible_references(self):
+        client = GitHubClient()
+        link = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
+        visible = cross_reference(f"<p>Regression test for issue {link}</p>", 18)
+        claimed_url = f"https://github.com/{REPOSITORY}/pull/19"
+        for state, assessment in (
+            ("OPEN", (claimed_url, None, [])),
+            ("MERGED", (None, {"state": "MERGED", "url": claimed_url,
+                              "base_branch": "develop", "merged_at": STAMP}, [])),
+        ):
+            with self.subTest(state=state):
+                claim = cross_reference(f"<p>Fixes {link}</p>", state=state, merged_at=STAMP)
+                with patch.object(client, "_request_json",
+                                  return_value=pull_request_link_response(timeline=[visible, claim])):
+                    self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), assessment)
 
     def test_list_transport_accepts_arrays_while_get_stays_object_only(self):
         client = GitHubClient()

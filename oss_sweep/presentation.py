@@ -549,7 +549,7 @@ def render(data: dict) -> str:
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
             lines.append("  Coverage: " + _text(scan.get("coverage", ""), 1000))
             if data.get("link_screened"):
-                lines.append(f"  No open linked PR found for {len(scan.get('issues', []))} issue(s).")
+                lines.append(f"  No confirmed open PR claim for {len(scan.get('issues', []))} issue(s).")
             for issue in scan.get("issues", [])[:5]:
                 lines.append("  #" + _number(issue.get("number")) + " " + _text(issue.get("title"), 160) +
                              " | " + _assignee_status(issue.get("assignees")))
@@ -584,6 +584,22 @@ def render(data: dict) -> str:
                 lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " | " +
                              _text(item["pull_request"]) + " merged into " + _text(item["base_branch"]) +
                              " on " + _text(item["merged_at"][:10]) + ".")
+        title_coverage = data.get("pull_request_title_coverage")
+        if title_coverage:
+            lines.append(_text(title_coverage))
+        references = data.get("pull_request_references", [])
+        if references:
+            lines.append("Pull request references for manual review (" + _number(len(references)) + ").")
+            for item in references[:_LIST_LIMIT]:
+                line = ("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " | " +
+                        _text(item["pull_request"]) + " | " + _text(item["state"]).lower())
+                if item["state"] == "MERGED":
+                    line += " into " + _text(item["base_branch"]) + " on " + _text(item["merged_at"][:10])
+                if item.get("source") == "title":
+                    line += " (title mention)"
+                lines.append(line + ".")
+            if len(references) > _LIST_LIMIT:
+                lines.append("Additional references are in the manifest or --json output.")
         for failure in data.get("failures", [])[:_LIST_LIMIT]:
             lines.append("Could not prepare/read " + _text(failure.get("repository")) +
                          (" #" + _number(failure["issue"]) if "issue" in failure else "") + ": " + _text(failure.get("error")))
