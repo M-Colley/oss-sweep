@@ -130,13 +130,26 @@ class GitHubIssuesTests(unittest.TestCase):
             self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["after"], "next-page")
 
-    def test_issue_description_checks_a_reporters_open_pr(self):
+    def test_reporters_plain_issue_description_link_is_advisory(self):
         client = GitHubClient()
-        body = f"<p>{pull_reference(12)} compares the centroid channels and returns the expected result.</p>"
+        body = f"<p>On {pull_reference(12)}, the original error still occurs with the feature disabled.</p>"
         with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body, reporter="Writer")):
             with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
-                self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7),
-                                 f"https://github.com/{REPOSITORY}/pull/12")
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                    {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/12"},
+                ]))
+            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+
+    def test_matching_author_comment_claim_overrides_a_description_reference(self):
+        client = GitHubClient()
+        body = f"<p>See {pull_reference(12)} for comparison.</p>"
+        comments = [rendered_comment(f"<p>I submitted a pull request: {pull_reference(12)}.</p>", author="Writer")]
+        response = pull_request_link_response(body=body, reporter="Writer", comments=comments)
+        with patch.object(client, "_request_json", return_value=response):
+            with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (
+                    f"https://github.com/{REPOSITORY}/pull/12", None, [],
+                ))
             get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
 
     def test_issue_description_checks_an_explicit_proposed_fix_by_another_author(self):

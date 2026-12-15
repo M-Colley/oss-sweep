@@ -749,7 +749,7 @@ class GitHubClient:
                     if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
                         merged = linked_pr
                 if after is None:
-                    linked_url = self._open_issue_pull_request(repo, issue)
+                    linked_url = self._open_issue_pull_request(repo, issue, references)
                     if linked_url:
                         return linked_url, None, []
                 page = timeline["pageInfo"]
@@ -765,7 +765,8 @@ class GitHubClient:
                 raise GitHubError("GitHub did not provide verifiable public pull request link data") from None
         raise GitHubError("GitHub pull request reference search reached its page limit; inspect open pull requests manually")
 
-    def _open_issue_pull_request(self, repo, issue):
+    def _open_issue_pull_request(self, repo, issue, references):
+        """Collect description references and return an open work claim."""
         links = _IssuePullRequests(repo)
         links.feed(issue["bodyHTML"])
         links.close()
@@ -776,8 +777,12 @@ class GitHubClient:
                 continue
             checked[number] = self._issue_reference_pull_request(repo, number)
             url, author = checked[number]
-            if url and (proposed or reporter.casefold() == author):
+            if not url:
+                continue
+            if proposed:
                 return url
+            if reporter.casefold() == author:
+                references.setdefault(url.casefold(), {"state": "OPEN", "url": url})
         for number, commenter in self._issue_comment_claims(repo, issue["comments"]["nodes"]):
             if number not in checked:
                 if len(checked) >= MAX_ISSUE_PR_LOOKUPS:

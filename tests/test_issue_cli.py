@@ -237,6 +237,37 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.assertIn(pr_url, human)
         self.assertFalse(self.state.exists())
 
+    def test_reporters_issue_description_reference_does_not_block_preparation(self):
+        pr_url = f"https://github.com/{REPOSITORY}/pull/259"
+        response = {"data": {"repository": {
+            "isPrivate": False, "isArchived": False, "isDisabled": False,
+            "issue": {
+                "url": f"https://github.com/{REPOSITORY}/issues/1",
+                "bodyHTML": f'<p>On <a data-hovercard-type="pull_request" href="{pr_url}">#259</a> the error persists.</p>',
+                "author": {"login": "reporter"}, "comments": {"nodes": []},
+                "closedByPullRequestsReferences": {"nodes": []},
+                "timelineItems": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+            },
+        }}}
+        original_get = self.github.get
+
+        def get(path, params=None):
+            if path == f"/repos/{REPOSITORY}/pulls/259":
+                return {"number": 259, "html_url": pr_url, "state": "open", "user": {"login": "reporter"},
+                        "base": {"repo": {"full_name": REPOSITORY, "private": False}}}
+            return original_get(path, params)
+
+        with patch.object(self.github, "_request_json", return_value=response), patch.object(self.github, "get", get):
+            code, report = self.invoke("issues", REPOSITORY, "--issue", "1", "--skip-linked-prs",
+                                       "--prepare", "--dry-run")
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["skipped"], [])
+        self.assertEqual([task["issue"] for task in report["tasks"]], [1])
+        self.assertEqual(report["pull_request_references"], [
+            {"repository": REPOSITORY, "issue": 1, "pull_request": pr_url, "state": "OPEN"},
+        ])
+        self.assertFalse(self.state.exists())
+
     def test_open_pr_title_references_are_opt_in_bounded_and_advisory(self):
         for item, number in zip(self.github.items, (31, 32, 310), strict=True):
             item.update(number=number, html_url=f"https://github.com/{REPOSITORY}/issues/{number}")
