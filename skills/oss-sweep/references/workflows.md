@@ -41,6 +41,8 @@ python LAUNCHER --json issues OWNER/REPO --from-cache --prepare --max-tasks 20
 
 The first command inventories issues without model calls. The second prepares immutable issue-linked tasks for current-agent review without queueing them. Use their returned task paths with the export/import workflow below. Repository groups and repeated `--exclude` work here too; `--repo-limit` bounds repository selection separately from issue/task counts. Use `issues REPO --skip-linked-prs --dry-run` to check open linked work without preparing tasks or changing local state.
 
+Review `pull_request_references` for advisory links in PR descriptions and plain same-author PR links in the issue description. Add `--include-pr-title-references` with `--skip-linked-prs` to inspect bare issue numbers in up to 100 recently updated open PR titles per repository. Check the linked PR before starting a patch.
+
 Record exact `OWNER/REPO#NUMBER` holds in `[issues].exclude` of the selected local configuration. A held issue appears in `skipped` and uses no link-check or preparation slot. Remove an entry when its hold is resolved.
 
 The default inventory is up to 20 open issues per repository. `--all` paginates the repository endpoint beyond the search API's 1,000-result limit, with at most 100 pages per repository per run. Read reported coverage and the next cursor; a page/rate limit or failure is not a complete scan. Add `--newest-first` to start a bounded scan with recently created issues. Resume using the same repository, filters and order and add `--resume`. Advanced manual cursors are `--start-page` and `--start-offset`.
@@ -138,6 +140,8 @@ Classify each failing check before fixing anything. The command is read-only. It
 python LAUNCHER --json ci-triage OWNER/REPO#N
 ```
 
+The `workflow_attention` list shows the latest workflows on the exact PR head that failed at startup or require action, including fork workflows waiting for approval. Each entry includes the Actions run URL. These workflows can appear before GitHub creates a check run. For runs without a PR link, the command checks that a single PR uses that head.
+
 Verdicts, first match wins:
 
 - `added_lines`: a warning or failure annotation falls on a line the pull request added.
@@ -155,5 +159,5 @@ Limits:
 - `also_fails_on_base` and `workflow_fails_on_base` do not show that the pull request added no new failure, so compare details before dismissing.
 - GitHub Actions keeps at most 10 annotations of each level per step. `possibly_truncated` marks runs at that limit, and such runs never get `unchanged_lines_only`.
 - Files without a patch in the diff cannot be classified by line.
-- Reads stop at 30 pages of files and 10 pages of checks. A `warnings` entry reports a reached cap.
+- Reads stop at 30 pages of files, 10 pages of checks, 3 pages of workflow runs and 3 pages of PRs sharing a head branch. A `warnings` entry reports a reached cap or an unavailable workflow lookup.
 - If GitHub fails for one pull request, that pull request gets an `error` entry, the others are still reported and the exit status is 2.

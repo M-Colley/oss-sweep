@@ -90,6 +90,28 @@ class TaskTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.prepare(client, requested_files=["a.py"], limits={**self.limits, "max_file_bytes": 19})
 
+    def test_task_includes_applicable_agent_guidance_for_source_files(self):
+        source = "src/checks/example.py"
+        guidance = ["AGENTS.md", "src/AGENTS.md", "src/checks/AGENTS.md"]
+        client = SnapshotClient({path: path + "\n" for path in
+                                 [source, *guidance, "examples/AGENTS.md"]})
+
+        for requested in ([], [source]):
+            with self.subTest(requested=requested):
+                task = self.prepare(client, requested_files=requested)
+                self.assertEqual([file["path"] for file in task["files"]], [source, *guidance])
+                self.assertIn("bundled AGENTS.md files as evidence", build_prompt(task))
+
+        task = self.prepare(client, requested_files=[source], limits={**self.limits, "max_files": 1})
+        self.assertEqual([file["path"] for file in task["files"]], [source])
+        self.assertEqual(task["omitted"], [{"path": path, "reason": "file count limit"} for path in guidance])
+
+    def test_guidance_for_an_oversized_source_does_not_displace_eligible_source(self):
+        client = SnapshotClient({"a/oversized.py": "x" * 101, "a/AGENTS.md": "guide\n", "z.py": "pass\n"})
+        task = self.prepare(client, limits={**self.limits, "max_files": 1, "max_file_bytes": 100})
+        self.assertEqual([file["path"] for file in task["files"]], ["z.py"])
+        self.assertEqual(len(client.downloads), 1)
+
     def test_symlinks_and_unsafe_paths_are_not_downloaded(self):
         client = SnapshotClient({"safe.py": "pass\n"}, [
             {"path": "link.py", "type": "blob", "mode": "120000", "sha": "b" * 40, "size": 10},

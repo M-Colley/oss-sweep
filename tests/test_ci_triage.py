@@ -11,6 +11,8 @@ from oss_sweep.github import GitHubError
 HEAD = "a" * 40
 BASE_SHA = "b" * 40
 REPO = "o/r"
+PR_HEAD = {"sha": HEAD, "ref": "patch", "repo": {"id": 9, "owner": {"login": "fork"}}}
+PR_CREATED = "2026-12-01T12:00:00Z"
 PATCH = "@@ -1,3 +1,4 @@\n ctx\n+new\n ctx\n-old\n@@ -20,2 +21,3 @@\n a\n+b\n+c\n\\ No newline at end of file"
 
 
@@ -23,15 +25,26 @@ def note(path, start, end=None, level="failure", message="m"):
     return {"path": path, "start_line": start, "end_line": end or start, "annotation_level": level, "message": message}
 
 
+def workflow(name, conclusion, id_, **overrides):
+    return {
+        "id": id_, "workflow_id": id_, "name": name, "status": "completed", "conclusion": conclusion,
+        "event": "pull_request", "head_sha": HEAD, "head_branch": "patch", "head_repository": {"id": 9},
+        "pull_requests": [], "created_at": "2026-12-01T12:01:00Z", **overrides,
+    }
+
+
 class FakeGitHub:
     """Serves canned API responses and records calls. Honors per_page and page."""
 
-    def __init__(self, files=None, head_runs=(), base_runs=(), head_statuses=(), base_statuses=(), annotations=None, history=None):
+    def __init__(self, files=None, head_runs=(), base_runs=(), head_statuses=(), base_statuses=(), annotations=None,
+                 history=None, workflow_runs=(), head_pulls=None):
         self.calls = []
         self.files = files if files is not None else [{"filename": "a.py", "patch": PATCH}]
         self.head_runs, self.base_runs = list(head_runs), list(base_runs)
         self.head_statuses, self.base_statuses = list(head_statuses), list(base_statuses)
         self.annotations = annotations or {}
+        self.workflow_runs = list(workflow_runs)
+        self.head_pulls = [{"number": 7, "head": PR_HEAD}] if head_pulls is None else head_pulls
         # Base commits, newest first: (sha, check runs, statuses).
         self.history = history or [(BASE_SHA, self.base_runs, self.base_statuses)]
 
@@ -43,7 +56,18 @@ class FakeGitHub:
     def __call__(self, path, params):
         self.calls.append((path, dict(params)))
         if path == f"repos/{REPO}/pulls/7":
-            return {"html_url": f"https://github.com/{REPO}/pull/7", "head": {"sha": HEAD}, "base": {"ref": "main"}}
+            return {
+                "html_url": f"https://github.com/{REPO}/pull/7",
+                "head": PR_HEAD,
+                "base": {"ref": "main"},
+                "created_at": PR_CREATED,
+            }
+        if path == f"repos/{REPO}/pulls":
+            assert params["head"] == "fork:patch" and params["state"] == "all"
+            return self._page(self.head_pulls, params)
+        if path == f"repos/{REPO}/actions/runs":
+            assert params["head_sha"] == HEAD
+            return {"workflow_runs": self._page(self.workflow_runs, params)}
         if path == f"repos/{REPO}/pulls/7/files":
             return self._page(self.files, params)
         if path == f"repos/{REPO}/commits":
@@ -61,6 +85,83 @@ class FakeGitHub:
 
 def report(fake):
     return ci_triage.triage([f"{REPO}#7"], fake)["reports"][0]
+
+
+class WorkflowAttentionTests(unittest.TestCase):
+    def test_workflows_are_reported_when_they_create_no_checks(self):
+        fake = FakeGitHub(workflow_runs=[
+            workflow("Build", "startup_failure", 71, event="pull_request_target"),
+            workflow("Lint", "action_required", 72, pull_requests=[{"number": 7}]),
+            workflow("Other fork", "startup_failure", 73, head_repository={"id": 10}),
+            workflow("Another PR", "startup_failure", 74, pull_requests=[{"number": 8}]),
+            workflow("Push to fork", "failure", 75, event="push"),
+            workflow("Different commit", "startup_failure", 76, head_sha=BASE_SHA),
+            workflow("Another branch", "action_required", 77, head_branch="other"),
+        ])
+        result = report(fake)
+        self.assertEqual(result["failing"], [])
+        self.assertCountEqual(result["workflow_attention"], [
+            {"name": "Build", "conclusion": "startup_failure", "url": f"https://github.com/{REPO}/actions/runs/71"},
+            {"name": "Lint", "conclusion": "action_required", "url": f"https://github.com/{REPO}/actions/runs/72"},
+        ])
+
+    def test_newer_run_replaces_older_workflow_attention(self):
+        fake = FakeGitHub(workflow_runs=[
+            workflow("Build", "startup_failure", 71, workflow_id=5),
+            workflow("Build", "success", 72, workflow_id=5),
+            workflow("Lint", "action_required", 73, workflow_id=6),
+            workflow("Lint", None, 74, workflow_id=6, status="in_progress"),
+        ])
+        self.assertEqual(report(fake)["workflow_attention"], [])
+
+    def test_newer_attempt_replaces_older_result_for_same_run(self):
+        fake = FakeGitHub(workflow_runs=[
+            workflow("Lint", "startup_failure", 71, run_attempt=1),
+            workflow("Lint", None, 71, run_attempt=2, status="in_progress"),
+        ])
+        self.assertEqual(report(fake)["workflow_attention"], [])
+
+    def test_shared_head_does_not_claim_unassociated_runs(self):
+        fake = FakeGitHub(
+            workflow_runs=[
+                workflow("Ambiguous", "startup_failure", 71),
+                workflow("Explicit", "action_required", 72, pull_requests=[{"number": 7}]),
+                workflow("Explicit", "success", 73, workflow_id=72),
+            ],
+            head_pulls=[{"number": 7, "head": PR_HEAD}, {"number": 8, "head": PR_HEAD}],
+        )
+        result = report(fake)
+        self.assertEqual([run["name"] for run in result["workflow_attention"]], ["Explicit"])
+        self.assertTrue(any("shared PR head" in item for item in result["warnings"]))
+
+    def test_unlinked_workflow_created_before_pr_is_ignored(self):
+        fake = FakeGitHub(workflow_runs=[
+            workflow("Lint", "startup_failure", 71, created_at="2026-11-30T12:00:00Z"),
+        ])
+        self.assertEqual(report(fake)["workflow_attention"], [])
+
+    def test_newer_attempt_inherits_explicit_pr_association(self):
+        fake = FakeGitHub(
+            workflow_runs=[
+                workflow("Lint", "startup_failure", 71, run_attempt=1, pull_requests=[{"number": 7}]),
+                workflow("Lint", None, 71, run_attempt=2, status="in_progress"),
+            ],
+            head_pulls=[{"number": 7, "head": PR_HEAD}, {"number": 8, "head": PR_HEAD}],
+        )
+        self.assertEqual(report(fake)["workflow_attention"], [])
+
+    def test_workflow_lookup_error_keeps_check_results(self):
+        fake = FakeGitHub(head_runs=[run("lint")])
+
+        def fetch(path, params):
+            if path.endswith("/actions/runs"):
+                raise GitHubError("GitHub refused the request.")
+            return fake(path, params)
+
+        result = report(fetch)
+        self.assertEqual(len(result["failing"]), 1)
+        self.assertEqual(result["workflow_attention"], [])
+        self.assertTrue(any("Could not read workflow runs" in item for item in result["warnings"]))
 
 
 class ReferenceTests(unittest.TestCase):
@@ -362,6 +463,18 @@ class ErrorTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_readable_workflow_attention(self):
+        fake = FakeGitHub(workflow_runs=[
+            workflow("Build", "startup_failure", 71),
+            workflow("Lint", "action_required", 72),
+        ])
+        out = io.StringIO()
+        with patch("oss_sweep.ci_triage.gh_fetch", fake), redirect_stdout(out):
+            self.assertEqual(main(["ci-triage", f"{REPO}#7"]), 0)
+        self.assertIn("Workflow startup failure | Build", out.getvalue())
+        self.assertIn("Workflow requires action | Lint", out.getvalue())
+        self.assertNotIn("No failing checks.", out.getvalue())
+
     def test_json_output(self):
         fake = FakeGitHub(head_runs=[run("lint")], base_runs=[run("lint")], annotations={1: [note("a.py", 2)]})
         out = io.StringIO()
