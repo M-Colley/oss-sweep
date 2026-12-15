@@ -1069,6 +1069,7 @@ def _parser():
     monitor.add_argument("--desktop", action="store_true")
     monitor.add_argument("--inbox", type=Path, help="Save a searchable local HTML report of active alerts")
     monitor.add_argument("--max-pages", type=int, default=10)
+    monitor.add_argument("--include-drafts", action="store_true", help="Report intervention alerts on draft pull requests too")
     alerts = commands.add_parser("alerts", help="Read the local intervention inbox")
     alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
     triage = commands.add_parser("ci-triage", help="Classify failing checks on pull requests against the base branch (read-only)")
@@ -1247,7 +1248,10 @@ def main(argv=None, *, managed_launcher=None):
                    "next_command": "python -m oss_sweep doctor"})
             return 0
         if args.command == "monitor":
-            summary = monitor_pull_requests(state, desktop=args.desktop, max_pages=args.max_pages, inbox=args.inbox)
+            summary = monitor_pull_requests(
+                state, desktop=args.desktop, max_pages=args.max_pages,
+                inbox=args.inbox, include_drafts=args.include_drafts,
+            )
             _emit(summary)
             return 0 if summary["status"] == "ok" else 2
         if args.command == "alerts":
