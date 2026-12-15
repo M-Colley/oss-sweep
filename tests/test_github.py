@@ -245,8 +245,8 @@ class GitHubTests(unittest.TestCase):
         client.get = Mock(return_value={"encoding": "base64", "content": "not base64!"})
         with self.assertRaises(GitHubError):
             client.blob("owner/example", "a" * 40, 10)
-        client.get = Mock(return_value={"encoding": "base64", "content": base64.b64encode("Ã©\n".encode()).decode()})
-        self.assertEqual(client.blob("owner/example", "a" * 40, 10), "Ã©\n")
+        client.get = Mock(return_value={"encoding": "base64", "content": base64.b64encode("é\n".encode()).decode()})
+        self.assertEqual(client.blob("owner/example", "a" * 40, 10), "é\n")
 
     def test_redirects_are_not_followed(self):
         self.assertIsNone(_NoRedirect().redirect_request(None, None, 302, "secret", {}, "https://evil.test"))

@@ -116,6 +116,7 @@ class GitHubIssuesTests(unittest.TestCase):
         timeline = [
             cross_reference(f"<p>See {anchor}</p>", 15),
             cross_reference(f"<p>This does not fix {anchor}</p>", 16),
+            cross_reference(f"<p>This doesn\u2019t fix {anchor}</p>", 24),
             cross_reference(f"<blockquote>Fixes {anchor}</blockquote>", 17),
             cross_reference("<p>The previous reference was removed.</p>", 18),
             cross_reference(f"<p>Fixes {anchor}</p>", 20, state="CLOSED"),
