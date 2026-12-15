@@ -580,6 +580,9 @@ def render(data: dict) -> str:
                 lines.append("  " + _text(item["repository"]) + " #" + _number(item["issue"]) + " | " +
                              _text(item["pull_request"]) + " merged into " + _text(item["base_branch"]) +
                              " on " + _text(item["merged_at"][:10]) + ".")
+        title_coverage = data.get("pull_request_title_coverage")
+        if title_coverage:
+            lines.append(_text(title_coverage))
         references = data.get("pull_request_references", [])
         if references:
             lines.append("Pull request references for manual review (" + _number(len(references)) + ").")
@@ -588,6 +591,8 @@ def render(data: dict) -> str:
                         _text(item["pull_request"]) + " | " + _text(item["state"]).lower())
                 if item["state"] == "MERGED":
                     line += " into " + _text(item["base_branch"]) + " on " + _text(item["merged_at"][:10])
+                if item.get("source") == "title":
+                    line += " (title mention)"
                 lines.append(line + ".")
             if len(references) > _LIST_LIMIT:
                 lines.append("Additional references are in the manifest or --json output.")

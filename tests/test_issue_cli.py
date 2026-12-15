@@ -237,18 +237,99 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.assertIn(pr_url, human)
         self.assertFalse(self.state.exists())
 
+    def test_open_pr_title_references_are_opt_in_bounded_and_advisory(self):
+        for item, number in zip(self.github.items, (31, 32, 310), strict=True):
+            item.update(number=number, html_url=f"https://github.com/{REPOSITORY}/issues/{number}")
+
+        def pull_request(number, title):
+            return {"__typename": "PullRequest", "number": number, "state": "OPEN",
+                    "url": f"https://github.com/{REPOSITORY}/pull/{number}", "title": title,
+                    "repository": {"nameWithOwner": REPOSITORY, "isPrivate": False}}
+
+        title_match = pull_request(82, "Allow excluding aggregates (#31) and review #31")
+        other_issue = pull_request(83, "Fix other/repository#31 while updating #310")
+        visible = pull_request(86, "Discuss #31")
+        closing = pull_request(87, "Fix #32")
+        requested_issues, title_limits = [], []
+
+        def request(path, *, payload):
+            self.assertEqual(path, "/graphql")
+            variables = payload["variables"]
+            repo = {"isPrivate": False, "isArchived": False, "isDisabled": False}
+            if "number" not in variables:
+                title_limits.append(variables["limit"])
+                repo["pullRequests"] = {"nodes": [title_match, other_issue, visible, closing]}
+            else:
+                number = variables["number"]
+                requested_issues.append(number)
+                url = f"https://github.com/{REPOSITORY}/issues/{number}"
+                links = []
+                if number == 31:
+                    links.append({"__typename": "CrossReferencedEvent", "isCrossRepository": False,
+                                  "source": {**visible, "bodyHTML": f'<p>Example <a href="{url}">#31</a></p>'}})
+                repo["issue"] = {
+                    "url": url, "bodyHTML": "", "author": None, "comments": {"nodes": []},
+                    "closedByPullRequestsReferences": {"nodes": [closing] if number == 32 else []},
+                    "timelineItems": {"nodes": links, "pageInfo": {"hasNextPage": False}},
+                }
+            return {"data": {"repository": repo}}
+
+        args = ("issues", REPOSITORY, "--all", "--dry-run", "--skip-linked-prs")
+        with patch.object(self.github, "_request_json", side_effect=request):
+            code, default = self.invoke(*args)
+            self.assertEqual(title_limits, [])
+            self.assertEqual(requested_issues, [31, 32, 310])
+            code_with_advisory, advisory = self.invoke(*args, "--include-pr-title-references")
+            self.assertEqual(title_limits, [100])
+            human_code, human = self.invoke(*args, "--include-pr-title-references", human=True)
+        self.assertEqual((code, code_with_advisory, human_code), (0, 0, 0))
+        self.assertEqual([issue["number"] for issue in advisory["repositories"][0]["issues"]], [31, 310])
+        self.assertEqual(advisory["skipped"], default["skipped"])
+        self.assertEqual(advisory["skipped"][0]["pull_request"], closing["url"])
+        self.assertEqual(advisory["pull_request_references"], [
+            *default["pull_request_references"],
+            {"repository": REPOSITORY, "issue": 31, "state": "OPEN", "pull_request": title_match["url"],
+             "source": "title"},
+            {"repository": REPOSITORY, "issue": 310, "state": "OPEN", "pull_request": other_issue["url"],
+             "source": "title"},
+        ])
+        self.assertEqual(len(default["pull_request_references"]), 1)
+        self.assertNotIn("pull_request_title_coverage", default)
+        self.assertIn("up to 100", advisory["pull_request_title_coverage"])
+        self.assertIn(advisory["pull_request_title_coverage"], human)
+        self.assertIn("open (title mention)", human)
+        self.assertIn("--include-pr-title-references", advisory["next_command"])
+
+    def test_pr_title_lookup_failure_keeps_native_screening_and_retries_next_invocation(self):
+        args = ("issues", REPOSITORY, "--all", "--skip-linked-prs", "--include-pr-title-references", "--dry-run")
+        with (patch.object(self.github, "issue_pull_request_links", return_value=(None, None, [])) as native,
+              patch.object(self.github, "open_pull_request_title_references",
+                           side_effect=[GitHubError("title lookup failed"), {}]) as titles):
+            code, failed = self.invoke(*args)
+            self.assertEqual(native.call_count, 3)
+            self.assertEqual(titles.call_count, 1)
+            retried_code, retried = self.invoke(*args)
+        self.assertEqual((code, retried_code), (2, 0))
+        self.assertEqual(failed["repositories"], retried["repositories"])
+        self.assertEqual(len(failed["failures"]), 1)
+        self.assertIn("title lookup failed", failed["failures"][0]["error"])
+        self.assertEqual(retried["failures"], [])
+
     def test_standalone_link_screen_resumes_cached_work_and_refreshes_issue_state(self):
         reference = {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/28"}
-        with patch.object(self.github, "issue_pull_request_links",
-                          side_effect=[(None, None, []), (None, None, [reference])]) as lookup:
+        with (patch.object(self.github, "issue_pull_request_links",
+                           side_effect=[(None, None, []), (None, None, [reference])]) as lookup,
+              patch.object(self.github, "open_pull_request_title_references", return_value={}) as title_lookup):
             code, first = self.invoke("issues", REPOSITORY, "--all", "--skip-linked-prs",
-                                      "--max-tasks", "1")
+                                      "--include-pr-title-references", "--max-tasks", "1")
             self.assertEqual(code, 0, first)
             self.assertEqual(first["next_command"], first["link_screen_resume_command"])
             self.assertNotIn("--prepare", first["next_command"])
+            self.assertIn("--include-pr-title-references", first["next_command"])
             self.github.items[1]["state"] = "closed"
             code, second = self.invoke("issues", REPOSITORY, "--from-cache", "--skip-linked-prs",
-                                       "--after-issue", f"{REPOSITORY}#1", "--max-tasks", "2", "--repo-limit", "21")
+                                       "--include-pr-title-references", "--after-issue", f"{REPOSITORY}#1",
+                                       "--max-tasks", "2", "--repo-limit", "21")
         self.assertEqual(code, 0, second)
         self.assertRegex(second["next_command"], r"(?:'--repo-limit'|--repo-limit) (?:'21'|21)(?: |$)")
         self.assertEqual([item["number"] for item in second["repositories"][0]["issues"]], [3])
@@ -257,6 +338,7 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         }])
         self.assertEqual(second["skipped"][0]["issue"], 2)
         self.assertEqual([call.args[1] for call in lookup.call_args_list], [1, 3])
+        self.assertEqual(title_lookup.call_count, 2)
         self.assertFalse((self.state / "tasks").exists())
 
     def test_inventory_and_cached_batches_need_no_model_or_configuration(self):

@@ -48,6 +48,21 @@ PR_REFERENCE_PAGE_SIZE = 25
 MAX_PR_REFERENCE_PAGES = 3
 MAX_ISSUE_PR_LOOKUPS = 5
 MAX_ISSUE_PR_COMMENTS = 10
+PR_TITLE_SCAN_LIMIT = 100
+_ISSUE_TITLE_MENTION = re.compile(r"(?<![\w/#.-])#([1-9][0-9]{0,18})(?![\w-])")
+
+_OPEN_PR_TITLES_QUERY = """
+query($owner: String!, $name: String!, $limit: Int!) {
+  repository(owner: $owner, name: $name) {
+    isPrivate
+    isArchived
+    isDisabled
+    pullRequests(first: $limit, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number state title url repository { nameWithOwner isPrivate } }
+    }
+  }
+}
+"""
 
 _LINKED_PR_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String,
@@ -658,6 +673,37 @@ class GitHubClient:
         """Find an open claim or the newest merged timeline claim."""
         open_pr, merged, _ = self.issue_pull_request_links(repo, number)
         return open_pr, merged
+
+    def open_pull_request_title_references(self, repo: str) -> dict[int, list[dict]]:
+        """Index issue mentions from a bounded page of open PR titles for manual review."""
+        owner, name = validate_repo(repo).split("/")
+        result = self._request_json("/graphql", payload={
+            "query": _OPEN_PR_TITLES_QUERY,
+            "variables": {"owner": owner, "name": name, "limit": PR_TITLE_SCAN_LIMIT},
+        })
+        references = {}
+        try:
+            if result.get("errors"):
+                raise ValueError
+            repository = result["data"]["repository"]
+            if any(repository[key] is not False for key in ("isPrivate", "isArchived", "isDisabled")):
+                raise ValueError
+            pulls = repository["pullRequests"]["nodes"]
+            if not isinstance(pulls, list) or len(pulls) > PR_TITLE_SCAN_LIMIT:
+                raise ValueError
+            for pr in pulls:
+                if pr["state"] != "OPEN" or pr["repository"]["nameWithOwner"].casefold() != repo.casefold():
+                    raise ValueError
+                url = _public_pull_request_url(pr)
+                title, truncated = _issue_text(pr["title"], "pull request title", 512)
+                if truncated:
+                    raise ValueError
+                reference = {"url": url, "state": "OPEN", "source": "title"}
+                for mention in dict.fromkeys(_ISSUE_TITLE_MENTION.findall(title)):
+                    references.setdefault(int(mention), {})[url.casefold()] = reference
+        except (AttributeError, GitHubError, KeyError, TypeError, ValueError):
+            raise GitHubError("GitHub did not provide verifiable public pull request titles") from None
+        return {number: list(matches.values()) for number, matches in references.items()}
 
     def issue_pull_request_links(self, repo: str, number: int) -> tuple[str | None, dict | None, list[dict]]:
         """Return work claims, or visible same-repository references for manual review."""

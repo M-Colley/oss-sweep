@@ -197,6 +197,8 @@ The check uses `GITHUB_TOKEN` or `GH_TOKEN` and counts each issue checked toward
 
 When the scan finds no confirmed work claim for an issue, `pull_request_references` lists open or merged PRs in the same repository whose current descriptions still visibly link to that issue. A reference leaves the issue eligible for preparation and flags the PR for manual review.
 
+Add `--include-pr-title-references` with `--skip-linked-prs` to also find bare issue numbers such as `(#31)` in open PR titles. The advisory reads up to 100 of the most recently updated open PR titles per repository. JSON marks these references with `"source": "title"`. Review the linked PR before starting a patch.
+
 Repeated `--prepare` batches skip previously prepared issues, advancing to later work. `--enqueue` can reuse and queue prepared tasks that have not yet been enqueued without rebuilding their source context. Such tasks keep their original issue/source snapshot; a comment update does not automatically create another job. Use `--refresh` explicitly to regenerate context and pin source again.
 
 `prepare`, `issues --prepare`, `issues --enqueue`, and `upgrade-libs` use each repository's default branch for source. Pass `--base-branch dev` when the project requires work against `dev`. The task records the requested branch and its pinned commit. Use `--refresh` when changing the branch for an already prepared issue.
