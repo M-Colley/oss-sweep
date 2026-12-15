@@ -142,6 +142,8 @@ class _Change:
     fingerprint: str = ""
     once: bool = False
     keep_head: str | None = None
+    observed_draft: bool = False
+    preserve_draft: bool = False
 
     def apply(self, connection: sqlite3.Connection) -> dict | None:
         if self.message is None:
@@ -149,16 +151,30 @@ class _Change:
                 """
                 UPDATE alert SET resolved_at = ?
                 WHERE key = ? AND resolved_at IS NULL AND fingerprint IS NOT ?
+                    AND (observed_draft = 0 OR ?)
                 """,
-                (_timestamp(_now()), self.key, self.keep_head),
+                (_timestamp(_now()), self.key, self.keep_head, not self.preserve_draft),
             )
+            if self.keep_head is not None:
+                connection.execute(
+                    "UPDATE alert SET observed_draft = ? "
+                    "WHERE key = ? AND resolved_at IS NULL AND fingerprint = ? "
+                    "AND observed_draft != ?",
+                    (self.observed_draft, self.key, self.keep_head, self.observed_draft),
+                )
             return None
 
         active = connection.execute(
-            "SELECT fingerprint FROM alert WHERE key = ? AND resolved_at IS NULL",
+            "SELECT id, fingerprint, observed_draft FROM alert "
+            "WHERE key = ? AND resolved_at IS NULL",
             (self.key,),
         ).fetchone()
         if active is not None and active["fingerprint"] == self.fingerprint:
+            if active["observed_draft"] != self.observed_draft:
+                connection.execute(
+                    "UPDATE alert SET observed_draft = ? WHERE id = ?",
+                    (self.observed_draft, active["id"]),
+                )
             return None
         moment = _timestamp(_now())
         if active is not None:
@@ -177,10 +193,10 @@ class _Change:
             return None
         cursor = connection.execute(
             """
-            INSERT INTO alert(key, fingerprint, message, url, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO alert(key, fingerprint, message, url, created_at, observed_draft)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (self.key, self.fingerprint, self.message, self.url, moment),
+            (self.key, self.fingerprint, self.message, self.url, moment, self.observed_draft),
         )
         return {
             "id": cursor.lastrowid,
@@ -209,7 +225,8 @@ class AlertStore:
                     message TEXT NOT NULL,
                     url TEXT,
                     created_at TEXT NOT NULL,
-                    resolved_at TEXT
+                    resolved_at TEXT,
+                    observed_draft INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS active_alert_key ON alert(key)
                     WHERE resolved_at IS NULL;
@@ -219,13 +236,35 @@ class AlertStore:
                     cursor TEXT NOT NULL,
                     cursors TEXT NOT NULL,
                     pending TEXT NOT NULL,
-                    checked INTEGER NOT NULL
+                    checked INTEGER NOT NULL,
+                    include_drafts INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS monitor_health (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     failures INTEGER NOT NULL
                 );
             """)
+            self._ensure_monitor_columns(connection)
+
+    @staticmethod
+    def _ensure_monitor_columns(connection):
+        columns = (("alert", "observed_draft"), ("monitor_progress", "include_drafts"))
+
+        def has_column(table, column):
+            return any(
+                row["name"] == column
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            )
+
+        if all(has_column(table, column) for table, column in columns):
+            return
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for table, column in columns:
+                if not has_column(table, column):
+                    connection.execute(
+                        f"ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                    )
 
     def _connect(self):
         connection = sqlite3.connect(self.path, timeout=10)
@@ -254,13 +293,14 @@ class AlertStore:
                 dict(row) for row in connection.execute(query + " ORDER BY id DESC")
             ]
 
-    def _cycle(self, prefix):
+    def _cycle(self, prefix, include_drafts):
         with closing(self._connect()) as connection:
             saved = connection.execute(
-                "SELECT cursor, cursors, pending, checked FROM monitor_progress WHERE account = ?",
+                "SELECT cursor, cursors, pending, checked, include_drafts "
+                "FROM monitor_progress WHERE account = ?",
                 (prefix,),
             ).fetchone()
-            if saved is not None:
+            if saved is not None and saved["include_drafts"] == include_drafts:
                 return _Cycle(
                     saved["cursor"],
                     set(json.loads(saved["cursors"])),
@@ -277,7 +317,7 @@ class AlertStore:
                 pending.setdefault(key, []).append(row["id"])
             return _Cycle(None, set(), pending, 0)
 
-    def _save_page(self, prefix, cycle, changes):
+    def _save_page(self, prefix, cycle, changes, *, include_drafts):
         alerts = []
         with closing(self._connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -287,14 +327,16 @@ class AlertStore:
                     alerts.append(alert)
             if cycle.cursor is not None:
                 connection.execute(
-                    "INSERT OR REPLACE INTO monitor_progress(account, cursor, cursors, pending, checked)"
-                    " VALUES (?, ?, ?, ?, ?)",
+                    "INSERT OR REPLACE INTO monitor_progress"
+                    "(account, cursor, cursors, pending, checked, include_drafts)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
                     (
                         prefix,
                         cycle.cursor,
                         json.dumps(sorted(cycle.cursors)),
                         json.dumps(cycle.pending),
                         cycle.checked,
+                        include_drafts,
                     ),
                 )
                 return alerts
@@ -581,8 +623,9 @@ def _ci_status(pr):
     return head, state
 
 
-def _plan_pr(client, pr, key, label, url, since, discussion_budget):
+def _plan_pr(client, pr, key, label, url, since, discussion_budget, *, include_drafts):
     changes, errors = [], []
+    draft = pr.get("isDraft")
 
     def update(kind, message, *, target=url, fingerprint="", once=False):
         alert_key = f"{key}:{kind}"
@@ -590,14 +633,17 @@ def _plan_pr(client, pr, key, label, url, since, discussion_budget):
             changes.append(_Change(alert_key))
         else:
             changes.append(
-                _Change(alert_key, f"{label}. {message}", target, fingerprint, once)
+                _Change(
+                    alert_key, f"{label}. {message}", target, fingerprint, once,
+                    observed_draft=draft,
+                )
             )
 
-    if pr.get("isDraft") is True:
+    if draft is True and not include_drafts:
         for kind in ("changes", "conflict", "ci", "discussion"):
-            update(kind, None)
+            changes.append(_Change(f"{key}:{kind}", preserve_draft=True))
         return changes, errors
-    if pr.get("isDraft") is not False:
+    if type(draft) is not bool:
         return changes, [f"{label}. GitHub did not return the draft state."]
 
     decision, mergeable = pr.get("reviewDecision"), pr.get("mergeable")
@@ -630,7 +676,7 @@ def _plan_pr(client, pr, key, label, url, since, discussion_budget):
             update("ci", None)
         else:
             # A rerun can pass through pending without changing the underlying failure.
-            changes.append(_Change(f"{key}:ci", keep_head=head))
+            changes.append(_Change(f"{key}:ci", keep_head=head, observed_draft=draft))
 
     try:
         latest = _latest_discussion(client, pr, since, discussion_budget)
@@ -653,7 +699,7 @@ def _result():
     }
 
 
-def _monitor(store, client, max_pages):
+def _monitor(store, client, max_pages, *, include_drafts):
     result = _result()
     try:
         login = client.account()
@@ -663,7 +709,7 @@ def _monitor(store, client, max_pages):
         result["errors"].append(str(error))
         return result, True
     prefix = f"github:{login.lower()}:"
-    cycle = store._cycle(prefix)
+    cycle = store._cycle(prefix, include_drafts)
     since = _timestamp(_now() - _DISCUSSION_AGE)
     checked = set()
     read_failed = False
@@ -686,7 +732,7 @@ def _monitor(store, client, max_pages):
         except _InvalidCursor as error:
             cycle.pending = None
             cycle.cursor = None
-            store._save_page(prefix, cycle, [])
+            store._save_page(prefix, cycle, [], include_drafts=include_drafts)
             result["errors"].append(
                 f"{error} The next run starts a new inventory cycle."
             )
@@ -720,13 +766,16 @@ def _monitor(store, client, max_pages):
                 url,
                 since,
                 discussion_budget,
+                include_drafts=include_drafts,
             )
             changes.extend(planned)
             result["errors"].extend(errors)
         cycle.cursor = after
         if after is not None:
             cycle.cursors.add(after)
-        result["alerts"].extend(store._save_page(prefix, cycle, changes))
+        result["alerts"].extend(
+            store._save_page(prefix, cycle, changes, include_drafts=include_drafts)
+        )
         if after is None:
             result["complete"] = True
             break
@@ -736,7 +785,8 @@ def _monitor(store, client, max_pages):
 
 
 def monitor_pull_requests(
-    state_dir: Path, *, desktop=False, max_pages=10, client=None, inbox=None
+    state_dir: Path, *, desktop=False, max_pages=10, client=None, inbox=None,
+    include_drafts=False,
 ) -> dict:
     """Check the current github.com account for open pull requests requiring action."""
     if type(max_pages) is not int or not 1 <= max_pages <= 200:
@@ -764,7 +814,9 @@ def monitor_pull_requests(
             return result
         if client is None:
             client = GitHubPullRequests(max_seconds=min(1200, max(120, 12 * max_pages)))
-        result, unavailable = _monitor(store, client, max_pages)
+        result, unavailable = _monitor(
+            store, client, max_pages, include_drafts=include_drafts
+        )
         alerts = result["alerts"]
         health_alert = store._monitor_health(unavailable)
         if health_alert is not None:
