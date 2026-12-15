@@ -128,6 +128,15 @@ exclude = ["example-org/example-project", "another-org/*"]
 
 `prepare`, `issues`, and `upgrade-libs` apply these exclusions to explicit repositories and saved groups before counting the repository limit. Use `--exclude` to add exclusions for one invocation. Discovery saves the full candidate group, including repositories found with `--starred-by`. Task selection leaves that group intact.
 
+Use exact issue references to hold individual issues out of an `issues` campaign.
+
+```toml
+[issues]
+exclude = ["example-org/example-project#42"]
+```
+
+Live and cached campaigns report matching issues as skipped before checking linked PRs, preparing tasks, or queueing work. Remove an entry when its hold is resolved.
+
 The shareable list lives in `oss-sweep-repos.json` beside your configuration path. Use global `--repos-file PATH` to choose another list. Repository selection does not require initialization, a model, or an API key.
 
 Save a bounded search directly into a group:

@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from .budget import BudgetLedger
-from .config import DEFAULT_CONFIG, load_config, update_config
+from .config import DEFAULT_CONFIG, issue_exclusions, load_config, update_config
 from .github import GitHubClient, GitHubError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT, validate_base_branch
 from . import providers
 from .proposals import check_diff, parse_proposal
@@ -468,6 +468,7 @@ def _branch_conflict(repository, number, saved, requested):
 
 def _issue_campaign(args, config, state, *, using_default_limits=False):
     from .issues import IssueCatalog, IssueSource, check_issue_scope, prepare_issue_task
+    excluded_issues = issue_exclusions(config)
     if not 1 <= args.limit <= 10000 or not 1 <= args.max_tasks <= 1000 or not 0 <= args.comments <= 5:
         raise ValueError("Use --limit 1–10000, --max-tasks 1–1000 and --comments 0–5")
     if not 1 <= args.max_pages <= 100 or not 1 <= args.start_page <= 1000000 or not 0 <= args.start_offset < 100:
@@ -526,6 +527,14 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
         client = CachedSource(client, state / "source.sqlite3")
     scans, events, skipped, failures, merged_prs = [], [], [], [], []
     pr_references = []
+
+    def skip_excluded_issue(repository, number):
+        if (repository.casefold(), number) not in excluded_issues:
+            return False
+        skipped.append({"repository": repository, "issue": number,
+                        "reason": "Issue excluded by issues.exclude in local configuration"})
+        return True
+
     slots, deferred = args.max_tasks, 0
     last_link_check = None
     link_deferred = False
@@ -578,7 +587,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 scan = {"repository": repository, "returned": len(records), "from_cache": True,
                         "complete": False, "coverage": "Cached records only; current GitHub state and full coverage are not verified."}
             elif args.issue:
-                records = [client.issue(repository, number) for number in dict.fromkeys(args.issue)]
+                records = [client.issue(repository, number) for number in dict.fromkeys(args.issue)
+                           if not skip_excluded_issue(repository, number)]
                 records = [record for record in records if matches_issue(record)]
                 if args.newest_first:
                     records.sort(key=lambda record: record["number"], reverse=True)
@@ -603,6 +613,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                     if args.skip_assigned or args.skip_linked_prs or branch_args:
                         resume_args += work_args
                     scan["resume_command"] = _command_text(resume_args)
+            records = [record for record in records if not skip_excluded_issue(repository, record["number"])]
             scan["issues"] = [] if screen_only else [
                 {**{key: record[key] for key in issue_fields},
                  "assignees": _reported_assignees(record, cached=args.from_cache)}

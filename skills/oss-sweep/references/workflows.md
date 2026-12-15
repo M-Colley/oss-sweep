@@ -43,6 +43,8 @@ The first command inventories issues without model calls. The second prepares im
 
 Review `pull_request_references` for advisory links in PR descriptions and plain same-author PR links in the issue description. Add `--include-pr-title-references` with `--skip-linked-prs` to inspect bare issue numbers in up to 100 recently updated open PR titles per repository. Check the linked PR before starting a patch.
 
+Record exact `OWNER/REPO#NUMBER` holds in `[issues].exclude` of the selected local configuration. A held issue appears in `skipped` and uses no link-check or preparation slot. Remove an entry when its hold is resolved.
+
 The default inventory is up to 20 open issues per repository. `--all` paginates the repository endpoint beyond the search API's 1,000-result limit, with at most 100 pages per repository per run. Read reported coverage and the next cursor; a page/rate limit or failure is not a complete scan. Add `--newest-first` to start a bounded scan with recently created issues. Resume using the same repository, filters and order and add `--resume`. Advanced manual cursors are `--start-page` and `--start-offset`.
 
 Select `--state open|closed|all`, repeat `--label` for labels that must all match, or repeat `--issue N` for specific issue numbers. Issue bodies and discussion excerpts are bounded. Preparation includes up to three comments by default; `--comments` accepts at most five, and `--file` can supply relevant source/test paths.

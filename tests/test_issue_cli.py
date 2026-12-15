@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from oss_sweep import cli, providers
+from oss_sweep.config import DEFAULT_CONFIG
 from oss_sweep.github import GitHubClient, GitHubError, GitHubRateLimitError
 from oss_sweep.issues import IssueCatalog
 from oss_sweep.presentation import render
@@ -100,6 +101,45 @@ class IssueCLIIntegrationTests(unittest.TestCase):
                              *([] if human else ["--json"]), *map(str, arguments)])
         text = output.getvalue() or error.getvalue()
         return code, text if human else json.loads(text)
+
+    def test_configured_issue_exclusion_skips_work_without_spending_a_slot(self):
+        self.config.write_text(DEFAULT_CONFIG + '\n[issues]\nexclude = ["OWNER/Example#1"]\n', encoding="utf-8")
+        options = ("issues", REPOSITORY, "--all", "--prepare", "--skip-linked-prs", "--max-tasks", "1", "--dry-run")
+        with patch.object(self.github, "issue_pull_request_links", return_value=(None, None, [])) as lookup:
+            code, report = self.invoke(*options)
+
+        self.assertEqual(code, 0, report)
+        self.assertEqual([skipped["issue"] for skipped in report["skipped"]], [1])
+        self.assertEqual([task["issue"] for task in report["tasks"]], [2])
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(report["deferred_issues"], 1)
+
+    def test_configured_issue_exclusion_applies_to_inventory_and_cached_preparation(self):
+        self.config.write_text(DEFAULT_CONFIG + '\n[issues]\nexclude = ["owner/example#1"]\n', encoding="utf-8")
+        code, inventory = self.invoke("issues", REPOSITORY, "--all")
+        self.assertEqual(code, 0, inventory)
+        self.assertEqual([item["number"] for item in inventory["repositories"][0]["issues"]], [2, 3])
+
+        code, cached = self.invoke("issues", REPOSITORY, "--from-cache", "--issue", "1", "--prepare")
+        self.assertEqual(code, 0, cached)
+        self.assertEqual(cached["skipped"][0]["issue"], 1)
+        self.assertEqual(cached["tasks"], [])
+        self.assertEqual(self.github.snapshots, 0)
+
+    def test_invalid_issue_exclusion_stops_before_scanning(self):
+        self.config.write_text(DEFAULT_CONFIG + '\n[issues]\nexclude = ["owner/example#0"]\n', encoding="utf-8")
+        code, report = self.invoke("issues", REPOSITORY, "--all", human=True)
+        self.assertNotEqual(code, 0)
+        self.assertIn("issues.exclude", report)
+        self.assertEqual(self.github.pages, [])
+
+    def test_explicitly_selected_excluded_issue_is_never_fetched(self):
+        self.config.write_text(DEFAULT_CONFIG + '\n[issues]\nexclude = ["owner/example#4"]\n', encoding="utf-8")
+        code, report = self.invoke("issues", REPOSITORY, "--issue", "4", "--issue", "2", "--prepare")
+
+        self.assertEqual(code, 0, report)
+        self.assertEqual([item["issue"] for item in report["skipped"]], [4])
+        self.assertEqual([task["issue"] for task in report["tasks"]], [2])
 
     def test_prepare_and_enqueue_skip_linked_issues_within_the_attempt_limit(self):
         url = f"https://github.com/{REPOSITORY}/pull/19"
