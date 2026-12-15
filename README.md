@@ -275,7 +275,7 @@ python -m oss_sweep budget
 
 Preparation saves a commit-pinned source bundle and queues its immutable snapshot. The dry run previews the selected work and budget estimate without claiming tasks or calling a model. `worker` processes one queued task by default. Follow its printed report and proposed-diff paths to review the result.
 
-Add `--file path/to/source.py` and `--file tests/test_source.py` when they establish the problem. Automatic selection is a bounded starting point. Other kinds are `bugfix`, `performance`, `dependency-upgrade` and `unity-upgrade`; Unity Editor work requires an explicit target version. Use `upgrade-libs` for dependency inventory and release-evidence preparation.
+Add `--file path/to/source.py` and `--file tests/test_source.py` when they establish the problem. GitHub task preparation includes applicable `AGENTS.md` files from the pinned commit when they fit the source limits. Check the omission list and read any excluded guidance before changing source. Other kinds are `bugfix`, `performance`, `dependency-upgrade` and `unity-upgrade`. Unity Editor work requires an explicit target version. Use `upgrade-libs` for dependency inventory and release-evidence preparation.
 
 ## What works today
 
