@@ -523,6 +523,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
     if not args.dry_run:
         client = CachedSource(client, state / "source.sqlite3")
     scans, events, skipped, failures, merged_prs = [], [], [], [], []
+    pr_references = []
     slots, deferred = args.max_tasks, 0
     last_link_check = None
     link_deferred = False
@@ -670,7 +671,7 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                         if args.skip_assigned:
                             last_link_check = f"{repository}#{number}"
                         try:
-                            linked_pr, merged_pr = client.linked_work_pull_requests(repository, number)
+                            linked_pr, merged_pr, references = client.issue_pull_request_links(repository, number)
                         except GitHubRateLimitError:
                             raise
                         except (GitHubError, ValueError) as error:
@@ -685,6 +686,11 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                             merged_prs.append({"repository": repository, "issue": number,
                                                "pull_request": merged_pr["url"], "base_branch": merged_pr["base_branch"],
                                                "merged_at": merged_pr["merged_at"]})
+                        for reference in references:
+                            details = {key: reference[key] for key in ("state", "base_branch", "merged_at")
+                                       if key in reference}
+                            pr_references.append({"repository": repository, "issue": number,
+                                                  "pull_request": reference["url"], **details})
                     if screen_only:
                         scan["issues"].append({**{key: record[key] for key in issue_fields},
                                                "assignees": assignees})
@@ -800,6 +806,8 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
               "issues_seen": sum(scan["returned"] for scan in scans), "dry_run": args.dry_run,
               "queued": args.enqueue and not args.dry_run, "calls_made": 0, "using_default_limits": using_default_limits,
               "next_command": _command_text(next_arguments)}
+    if args.skip_linked_prs:
+        result["pull_request_references"] = pr_references
     if args.skip_assigned:
         result["skip_assigned"] = True
     if check_assignments:

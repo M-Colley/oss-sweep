@@ -195,6 +195,8 @@ Add `--skip-linked-prs` to an inventory to list only issues where the check did 
 
 The check uses `GITHUB_TOKEN` or `GH_TOKEN` and counts each issue checked toward `--max-tasks`. It reads up to three pages of timeline references per issue. The report includes one linked open PR for each issue skipped. When work is deferred, the report gives a cached continuation command that starts after the last attempt. A failed or incomplete lookup leaves the issue available for a later retry by issue number. When both filters are enabled, the assignment check runs first.
 
+When the scan finds no confirmed work claim for an issue, `pull_request_references` lists open or merged PRs in the same repository whose current descriptions still visibly link to that issue. A reference leaves the issue eligible for preparation and flags the PR for manual review.
+
 Repeated `--prepare` batches skip previously prepared issues, advancing to later work. `--enqueue` can reuse and queue prepared tasks that have not yet been enqueued without rebuilding their source context. Such tasks keep their original issue/source snapshot; a comment update does not automatically create another job. Use `--refresh` explicitly to regenerate context and pin source again.
 
 `prepare`, `issues --prepare`, `issues --enqueue`, and `upgrade-libs` use each repository's default branch for source. Pass `--base-branch dev` when the project requires work against `dev`. The task records the requested branch and its pinned commit. Use `--refresh` when changing the branch for an already prepared issue.
