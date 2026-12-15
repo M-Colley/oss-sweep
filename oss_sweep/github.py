@@ -117,7 +117,7 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
 class _BodyLinks(HTMLParser):
     """Visit visible links with their preceding text in the current block."""
 
-    _negation = re.compile(r"(?:\b(?:no|not|never|without|cannot)|n['â€™]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
+    _negation = re.compile(r"(?:\b(?:no|not|never|without|cannot)|n['’]t)(?:\s+\w+){0,3}\s*$", re.IGNORECASE)
     _quoted = {"blockquote", "pre", "code", "del", "s", "strike"}
     _boundary = {"p", "div", "li", "br", "hr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6"}
 
@@ -1011,7 +1011,7 @@ class GitHubClient:
 
     def discover(self, query: str, limit: int = 30) -> dict:
         if not isinstance(query, str) or not query.strip() or len(query) > 256:
-            raise ValueError("Search query must contain 1â€“256 characters")
+            raise ValueError("Search query must contain 1–256 characters")
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Search limit must be between 1 and 1000")
         repos = []
