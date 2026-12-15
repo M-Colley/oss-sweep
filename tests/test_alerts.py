@@ -301,6 +301,91 @@ class PullRequestMonitorTests(unittest.TestCase):
         self.assertEqual(self.scan()["checked"], 0)
         self.assertEqual(self.active_kinds(), set())
 
+    def test_drafts_are_checked_with_explicit_opt_in(self):
+        result = self.scan(
+            pr(
+                draft=True,
+                checks="FAILURE",
+                mergeable="CONFLICTING",
+                review="CHANGES_REQUESTED",
+                discussion=timeline(comment("maintainer")),
+            ),
+            include_drafts=True,
+        )
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(self.active_kinds(), {"changes", "conflict", "ci", "discussion"})
+
+    def test_draft_alerts_survive_a_default_scan_without_renotifying(self):
+        draft = pr(
+            draft=True, checks="FAILURE",
+            discussion=timeline(comment("maintainer")),
+        )
+        self.assertEqual(len(self.scan(draft, include_drafts=True)["alerts"]), 2)
+        self.scan(draft)
+        self.assertEqual(self.active_kinds(), {"ci", "discussion"})
+        self.assertEqual(self.scan(draft, include_drafts=True)["alerts"], [])
+        self.scan(pr(draft=True), include_drafts=True)
+        self.assertEqual(self.active_kinds(), set())
+
+    def test_default_clears_previous_ready_conditions_when_a_pr_turns_draft(self):
+        self.scan(pr(checks="FAILURE"))
+        self.scan(pr(draft=True, checks="FAILURE"))
+        self.assertEqual(self.active_kinds(), set())
+
+    def test_switching_draft_mode_restarts_inventory_and_keeps_alerts(self):
+        self.scan(pr(checks="FAILURE"))
+        original = FakeGitHub({None: page(pr(2), next_page="old-tail")})
+        read = monitor_pull_requests(self.state, client=original, max_pages=1)
+        self.assertFalse(read["complete"])
+
+        inclusive = FakeGitHub({
+            None: page(pr(checks="FAILURE"), next_page="new-tail"),
+            "new-tail": page(pr(2), pr(3)),
+        })
+        read = monitor_pull_requests(
+            self.state, client=inclusive, max_pages=1, include_drafts=True
+        )
+        self.assertEqual(read["cycle_checked"], 1)
+        finished = monitor_pull_requests(
+            self.state, client=inclusive, max_pages=1, include_drafts=True
+        )
+        self.assertTrue(finished["complete"])
+        self.assertEqual(finished["cycle_checked"], 3)
+        self.assertEqual(inclusive.inventory_reads, [None, "new-tail"])
+        default = FakeGitHub({None: page(pr(checks="FAILURE"), pr(2), pr(3))})
+        self.assertTrue(monitor_pull_requests(self.state, client=default)["complete"])
+        self.assertEqual(default.inventory_reads, [None])
+        self.assertEqual(self.active_kinds(), {"ci"})
+
+    def test_monitor_migrates_previous_alerts_and_resume_cursor(self):
+        with closing(sqlite3.connect(self.state / "alerts.sqlite3")) as old:
+            old.executescript("""
+                CREATE TABLE alert (
+                    id INTEGER PRIMARY KEY, key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                    message TEXT NOT NULL, url TEXT, created_at TEXT NOT NULL, resolved_at TEXT
+                );
+                CREATE TABLE monitor_progress (
+                    account TEXT PRIMARY KEY, cursor TEXT NOT NULL, cursors TEXT NOT NULL,
+                    pending TEXT NOT NULL, checked INTEGER NOT NULL
+                );
+                INSERT INTO monitor_progress
+                VALUES ('github:example:', 'old-tail', '["old-tail"]', '{}', 1);
+            """)
+            old.execute(
+                "INSERT INTO alert VALUES (1, ?, ?, ?, NULL, ?, NULL)",
+                ("github:example:owner/repo#1:ci", HEAD, "Prior failure", "2026-01-01T00:00:00Z"),
+            )
+            old.commit()
+
+        default = FakeGitHub({"old-tail": page(pr(2))})
+        result = monitor_pull_requests(self.state, client=default)
+        self.assertEqual(default.inventory_reads, ["old-tail"])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["cycle_checked"], 2)
+        self.assertEqual(self.active_kinds(), {"ci"})
+        self.scan(pr(draft=True, checks="FAILURE"))
+        self.assertEqual(self.active_kinds(), set())
+
     def test_pull_requests_and_discussions_follow_cursors(self):
         client = FakeGitHub(
             {

@@ -58,6 +58,13 @@ class CLITests(unittest.TestCase):
         output = stdout.getvalue() or stderr.getvalue()
         return code, json.loads(output)
 
+    def test_monitor_can_include_drafts(self):
+        with patch.object(cli, "monitor_pull_requests", return_value={"status": "ok"}) as monitor:
+            code, result = self.invoke("monitor", "--include-drafts")
+        self.assertEqual(code, 0)
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(monitor.call_args.kwargs["include_drafts"])
+
     def configure_provider(self, kind="ollama", **replacements):
         text = self.config.read_text(encoding="utf-8")
         text = text.replace('kind = "manual"', f'kind = "{kind}"')

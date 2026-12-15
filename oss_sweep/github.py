@@ -48,6 +48,21 @@ PR_REFERENCE_PAGE_SIZE = 25
 MAX_PR_REFERENCE_PAGES = 3
 MAX_ISSUE_PR_LOOKUPS = 5
 MAX_ISSUE_PR_COMMENTS = 10
+PR_TITLE_SCAN_LIMIT = 100
+_ISSUE_TITLE_MENTION = re.compile(r"(?<![\w/#.-])#([1-9][0-9]{0,18})(?![\w-])")
+
+_OPEN_PR_TITLES_QUERY = """
+query($owner: String!, $name: String!, $limit: Int!) {
+  repository(owner: $owner, name: $name) {
+    isPrivate
+    isArchived
+    isDisabled
+    pullRequests(first: $limit, states: OPEN, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number state title url repository { nameWithOwner isPrivate } }
+    }
+  }
+}
+"""
 
 _LINKED_PR_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String,
@@ -214,6 +229,19 @@ class _IssueWorkLink(_BodyLinks):
             self.related_text = ""
         claim = self.claim.search(self.prefix)
         if matches_issue and claim and not self._negation.search(self.prefix[:claim.start()]):
+            self.found = True
+
+
+class _IssueReferenceLink(_BodyLinks):
+    """Find a rendered issue link even when the surrounding text makes no claim."""
+
+    def __init__(self, issue_url):
+        super().__init__()
+        self.issue_url = issue_url.casefold()
+        self.found = False
+
+    def visit_link(self, attrs):
+        if (attrs.get("href") or "").casefold() == self.issue_url:
             self.found = True
 
 
@@ -698,11 +726,48 @@ class GitHubClient:
 
     def linked_work_pull_requests(self, repo: str, number: int) -> tuple[str | None, dict | None]:
         """Find an open claim or the newest merged timeline claim."""
+        open_pr, merged, _ = self.issue_pull_request_links(repo, number)
+        return open_pr, merged
+
+    def open_pull_request_title_references(self, repo: str) -> dict[int, list[dict]]:
+        """Index issue mentions from a bounded page of open PR titles for manual review."""
+        owner, name = validate_repo(repo).split("/")
+        result = self._request_json("/graphql", payload={
+            "query": _OPEN_PR_TITLES_QUERY,
+            "variables": {"owner": owner, "name": name, "limit": PR_TITLE_SCAN_LIMIT},
+        })
+        references = {}
+        try:
+            if result.get("errors"):
+                raise ValueError
+            repository = result["data"]["repository"]
+            if any(repository[key] is not False for key in ("isPrivate", "isArchived", "isDisabled")):
+                raise ValueError
+            pulls = repository["pullRequests"]["nodes"]
+            if not isinstance(pulls, list) or len(pulls) > PR_TITLE_SCAN_LIMIT:
+                raise ValueError
+            for pr in pulls:
+                if pr["state"] != "OPEN" or pr["repository"]["nameWithOwner"].casefold() != repo.casefold():
+                    raise ValueError
+                url = _public_pull_request_url(pr)
+                title, truncated = _issue_text(pr["title"], "pull request title", 512)
+                if truncated:
+                    raise ValueError
+                reference = {"url": url, "state": "OPEN", "source": "title"}
+                for mention in dict.fromkeys(_ISSUE_TITLE_MENTION.findall(title)):
+                    references.setdefault(int(mention), {})[url.casefold()] = reference
+        except (AttributeError, GitHubError, KeyError, TypeError, ValueError):
+            raise GitHubError("GitHub did not provide verifiable public pull request titles") from None
+        return {number: list(matches.values()) for number, matches in references.items()}
+
+    def issue_pull_request_links(self, repo: str, number: int) -> tuple[str | None, dict | None, list[dict]]:
+        """Return work claims, or visible same-repository references for manual review."""
         owner, name = validate_repo(repo).split("/")
         _integer(number, "Issue number", 1, 2**31 - 1)
         issue_url = f"https://github.com/{repo}/issues/{number}"
         after, seen_cursors = None, set()
         merged = None
+        references = {}
         for _ in range(MAX_PR_REFERENCE_PAGES):
             result = self._request_json("/graphql", payload={
                 "query": _LINKED_PR_QUERY,
@@ -725,26 +790,26 @@ class GitHubClient:
                 if closing:
                     if closing[0]["state"] != "OPEN":
                         raise ValueError
-                    return _public_pull_request_url(closing[0]), None
+                    return _public_pull_request_url(closing[0]), None, []
                 timeline = issue["timelineItems"]
                 nodes = timeline["nodes"]
                 if not isinstance(nodes, list) or len(nodes) > PR_REFERENCE_PAGE_SIZE:
                     raise ValueError
                 for event in nodes:
-                    linked_pr = self._linked_timeline_pull_request(event, repo, issue_url)
+                    linked_pr = self._linked_timeline_pull_request(event, repo, issue_url, references)
                     if linked_pr is None:
                         continue
                     if linked_pr["state"] == "OPEN":
-                        return linked_pr["url"], None
+                        return linked_pr["url"], None, []
                     if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
                         merged = linked_pr
                 if after is None:
-                    linked_url = self._open_issue_pull_request(repo, issue)
+                    linked_url = self._open_issue_pull_request(repo, issue, references)
                     if linked_url:
-                        return linked_url, None
+                        return linked_url, None, []
                 page = timeline["pageInfo"]
                 if page["hasNextPage"] is False:
-                    return None, merged
+                    return None, merged, [] if merged else list(references.values())
                 after = page["endCursor"]
                 if page["hasNextPage"] is not True or not isinstance(after, str) or not 0 < len(after) <= 500:
                     raise ValueError
@@ -755,7 +820,8 @@ class GitHubClient:
                 raise GitHubError("GitHub did not provide verifiable public pull request link data") from None
         raise GitHubError("GitHub pull request reference search reached its page limit; inspect open pull requests manually")
 
-    def _open_issue_pull_request(self, repo, issue):
+    def _open_issue_pull_request(self, repo, issue, references):
+        """Collect description references and return an open work claim."""
         links = _IssuePullRequests(repo)
         links.feed(issue["bodyHTML"])
         links.close()
@@ -766,8 +832,12 @@ class GitHubClient:
                 continue
             checked[number] = self._issue_reference_pull_request(repo, number)
             url, author = checked[number]
-            if url and (proposed or reporter.casefold() == author):
+            if not url:
+                continue
+            if proposed:
                 return url
+            if reporter.casefold() == author:
+                references.setdefault(url.casefold(), {"state": "OPEN", "url": url})
         for number, commenter in self._issue_comment_claims(repo, issue["comments"]["nodes"]):
             if number not in checked:
                 if len(checked) >= MAX_ISSUE_PR_LOOKUPS:
@@ -811,7 +881,7 @@ class GitHubClient:
                 yield number, author.casefold()
 
     @staticmethod
-    def _linked_timeline_pull_request(event, repo, issue_url):
+    def _linked_timeline_pull_request(event, repo, issue_url, references):
         if event["__typename"] != "CrossReferencedEvent" or type(event["isCrossRepository"]) is not bool:
             raise ValueError
         if event["isCrossRepository"]:
@@ -832,15 +902,23 @@ class GitHubClient:
             work_link.feed(pr["bodyHTML"])
             work_link.close()
             issue_number = issue_url.rsplit("/", 1)[1]
-            if not (work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)):
-                return None
+            claims_work = work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)
+            if not claims_work:
+                reference_link = _IssueReferenceLink(issue_url)
+                reference_link.feed(pr["bodyHTML"])
+                reference_link.close()
+                if not reference_link.found:
+                    return None
             linked = {"state": pr["state"], "url": url}
             if is_merged:
                 base, truncated = _issue_text(pr["baseRefName"], "pull request base branch", 255)
                 if not base or truncated:
                     raise ValueError
                 linked.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
-            return linked
+            if claims_work:
+                return linked
+            references.setdefault(url.casefold(), linked)
+            return None
         except (AssertionError, AttributeError, GitHubError, KeyError, TypeError, ValueError):
             if not is_merged:
                 raise
