@@ -55,6 +55,8 @@ PR_REFERENCE_PAGE_SIZE = 25
 MAX_PR_REFERENCE_PAGES = 3
 MAX_ISSUE_PR_LOOKUPS = 5
 MAX_ISSUE_PR_COMMENTS = 10
+MAX_ISSUE_COMMIT_REFERENCES = 5
+MAX_COMMIT_ASSOCIATED_PRS = 3
 PR_TITLE_SCAN_LIMIT = 100
 _ISSUE_TITLE_MENTION = re.compile(r"(?<![\w/#.-])#([1-9][0-9]{0,18})(?![\w-])")
 
@@ -73,7 +75,7 @@ query($owner: String!, $name: String!, $limit: Int!) {
 
 _LINKED_PR_QUERY = """
 query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: String,
-      $commentLimit: Int!, $readComments: Boolean!) {
+      $commentLimit: Int!, $readComments: Boolean!, $commitLimit: Int!, $associatedPrLimit: Int!) {
   repository(owner: $owner, name: $name) {
     isPrivate
     isArchived
@@ -83,6 +85,26 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
       bodyHTML
       comments(last: $commentLimit) @include(if: $readComments) {
         nodes { author { login } bodyHTML isMinimized }
+      }
+      commitReferences: timelineItems(first: $commitLimit, itemTypes: [REFERENCED_EVENT])
+        @include(if: $readComments) {
+        nodes {
+          ... on ReferencedEvent {
+            isCrossRepository
+            isDirectReference
+            commitRepository { nameWithOwner isPrivate }
+            commit {
+              oid
+              repository { nameWithOwner isPrivate }
+              associatedPullRequests(first: $associatedPrLimit) {
+                nodes {
+                  number state url baseRefName mergedAt
+                  repository { nameWithOwner isPrivate }
+                }
+              }
+            }
+          }
+        }
       }
       closedByPullRequestsReferences(first: 1, includeClosedPrs: false) {
         nodes {
@@ -423,6 +445,16 @@ def _public_pull_request_url(pr):
     return url
 
 
+def _timeline_pull_request_summary(pr, url):
+    reference = {"state": pr["state"], "url": url}
+    if pr["state"] == "MERGED":
+        base, truncated = _issue_text(pr["baseRefName"], "pull request base branch", 255)
+        if not base or truncated:
+            raise ValueError
+        reference.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
+    return reference
+
+
 _ANSI_SGR = re.compile(r"\x1b\[[0-9;:]*m")
 
 
@@ -587,7 +619,13 @@ class GitHubClient:
         if isinstance(errors, list) and errors and (
             response_headers.get("X-RateLimit-Remaining") == "0"
             or response_headers.get("Retry-After")
-            or any(isinstance(error, dict) and error.get("type") == "RATE_LIMITED" for error in errors)
+            or any(
+                isinstance(error, dict) and (
+                    error.get("type") == "RATE_LIMITED"
+                    or isinstance(error.get("extensions"), dict) and error["extensions"].get("code") == "RATE_LIMITED"
+                )
+                for error in errors
+            )
         ):
             hint = _retry_hint(response_headers)
             raise GitHubRateLimitError(f"GitHub GraphQL rate limit reached{hint}; no retry was made")
@@ -821,14 +859,25 @@ class GitHubClient:
         merged = None
         references = {}
         checked, comment_references = {}, {}
+        commit_references = None
         for _ in range(MAX_PR_REFERENCE_PAGES):
             result = self._request_json("/graphql", payload={
                 "query": _LINKED_PR_QUERY,
                 "variables": {"owner": owner, "name": name, "number": number,
                               "limit": PR_REFERENCE_PAGE_SIZE, "after": after,
-                              "commentLimit": MAX_ISSUE_PR_COMMENTS, "readComments": after is None},
+                              "commentLimit": MAX_ISSUE_PR_COMMENTS, "readComments": after is None,
+                              "commitLimit": MAX_ISSUE_COMMIT_REFERENCES,
+                              "associatedPrLimit": MAX_COMMIT_ASSOCIATED_PRS},
             })
-            if not isinstance(result, dict) or result.get("errors"):
+            if not isinstance(result, dict):
+                raise GitHubError("GitHub could not verify the issue's pull request links")
+            errors = result.get("errors")
+            if errors and (not isinstance(errors, list) or any(
+                not isinstance(error, dict)
+                or not isinstance(error.get("path"), list)
+                or error["path"][:3] != ["repository", "issue", "commitReferences"]
+                for error in errors
+            )):
                 raise GitHubError("GitHub could not verify the issue's pull request links")
             try:
                 repository = result["data"]["repository"]
@@ -857,6 +906,8 @@ class GitHubClient:
                     if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
                         merged = linked_pr
                 if after is None:
+                    if not errors:
+                        commit_references = issue.get("commitReferences")
                     linked_url = self._open_issue_pull_request(repo, issue, references, checked, comment_references)
                     if linked_url:
                         return linked_url, None, []
@@ -865,6 +916,7 @@ class GitHubClient:
                     if merged:
                         return None, merged, []
                     self._add_issue_comment_references(repo, references, checked, comment_references)
+                    self._add_issue_commit_references(repo, references, commit_references)
                     return None, None, list(references.values())
                 after = page["endCursor"]
                 if page["hasNextPage"] is not True or not isinstance(after, str) or not 0 < len(after) <= 500:
@@ -914,6 +966,39 @@ class GitHubClient:
             pr, _ = checked[number]
             if pr:
                 references.setdefault(pr["url"].casefold(), {**pr, "source": "comment"})
+
+    @staticmethod
+    def _add_issue_commit_references(repo, references, connection):
+        """Report PR associations from direct references to commits in this repository."""
+        nodes = connection.get("nodes") if isinstance(connection, dict) else None
+        if not isinstance(nodes, list) or len(nodes) > MAX_ISSUE_COMMIT_REFERENCES:
+            return
+        for event in nodes:
+            try:
+                if event["isCrossRepository"] is not False or event["isDirectReference"] is not True:
+                    continue
+                commit = event["commit"]
+                if not _sha(commit["oid"]):
+                    continue
+                repositories = (event["commitRepository"], commit["repository"])
+                if any(item["isPrivate"] is not False or item["nameWithOwner"].casefold() != repo.casefold()
+                       for item in repositories):
+                    continue
+                pulls = commit["associatedPullRequests"]["nodes"]
+            except (AttributeError, KeyError, TypeError):
+                continue
+            if not isinstance(pulls, list) or len(pulls) > MAX_COMMIT_ASSOCIATED_PRS:
+                continue
+            for pr in pulls:
+                try:
+                    if (pr["state"] not in ("OPEN", "MERGED")
+                            or pr["repository"]["nameWithOwner"].casefold() != repo.casefold()):
+                        continue
+                    url = _public_pull_request_url(pr)
+                    reference = _timeline_pull_request_summary(pr, url)
+                    references.setdefault(url.casefold(), {**reference, "source": "commit"})
+                except (AttributeError, GitHubError, KeyError, TypeError, ValueError):
+                    continue
 
     def _issue_reference_pull_request(self, repo, number):
         pr = self.get(f"/repos/{repo}/pulls/{number}")
@@ -991,12 +1076,7 @@ class GitHubClient:
                 reference_link.close()
                 if not reference_link.found:
                     return None
-            linked = {"state": pr["state"], "url": url}
-            if is_merged:
-                base, truncated = _issue_text(pr["baseRefName"], "pull request base branch", 255)
-                if not base or truncated:
-                    raise ValueError
-                linked.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
+            linked = _timeline_pull_request_summary(pr, url)
             if claims_work:
                 return linked
             if cross_repository:
