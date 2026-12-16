@@ -1267,6 +1267,11 @@ def _parser():
     feedback.add_argument("--pull-request", type=int, action="append", default=[], metavar="NUMBER",
                           help="Read a known pull request directly. Repeat for up to 20 PRs.")
     feedback.add_argument("--max-pages", type=int, default=2, help="Pages per feedback source and pull request (1–10)")
+    pr_search = commands.add_parser("pr-search", help="Find public PRs by a phrase in their titles or descriptions")
+    pr_search.add_argument("repo", metavar="OWNER/REPO")
+    pr_search.add_argument("phrase", help="One phrase or code identifier to search for")
+    pr_search.add_argument("--limit", type=int, default=20, help="Pull requests per search page (1–50)")
+    pr_search.add_argument("--page", type=int, default=1, help="GitHub search page, starting at 1")
     for command in dict.fromkeys(commands.choices.values()):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     return parser
@@ -1371,6 +1376,10 @@ def main(argv=None, *, managed_launcher=None):
                                                 numbers=args.pull_request)
             _emit(result)
             return 0 if result["complete"] else 2
+        if args.command == "pr-search":
+            result = GitHubClient().search_pull_requests(args.repo, args.phrase, limit=args.limit, page=args.page)
+            _emit(result)
+            return 2 if result["incomplete_results"] else 0
         planning = args.command in ("gate", "bundle", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
         using_default_limits = planning and not config_path.is_file()
         if not config_path.is_file() and not planning:
@@ -1416,8 +1425,8 @@ def main(argv=None, *, managed_launcher=None):
             _emit(summary)
         return 0
     except (ValueError, OSError, sqlite3.Error, GitHubError, providers.ProviderError, InvalidOperation) as error:
-        if args.command == "pr-feedback":
-            _emit({"status": "error", "error": str(error), "next_command": "python -m oss_sweep pr-feedback --help"},
+        if args.command in ("pr-feedback", "pr-search"):
+            _emit({"status": "error", "error": str(error), "next_command": f"python -m oss_sweep {args.command} --help"},
                   sys.stderr)
             return 2
         message = (f"Configuration already exists at {config_path}. Check setup with: python -m oss_sweep doctor"

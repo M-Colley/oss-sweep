@@ -382,6 +382,18 @@ def render(data: dict) -> str:
         lines.extend(_text(error) for error in data.get("errors", []))
     elif status == "pr_feedback_checked":
         lines = _pr_feedback(data)
+    elif status == "pr_search_checked":
+        lines = [f"PR search for {data['phrase']!r} in {data['repository']}",
+                 f"Search page {data['page']}. GitHub reports {data['total_matches']} matches.",
+                 data["coverage"]]
+        lines.extend(f"#{item['number']} {item['title']} ({item['state']}) {item['url']}"
+                     for item in data["pull_requests"])
+        if data["incomplete_results"]:
+            lines.append("GitHub reported incomplete search results.")
+        if data["next_page"] is not None:
+            lines.append(f"Read the next page with --page {data['next_page']} and the same --limit.")
+        elif data["total_matches"] > 1000:
+            lines.append("Use a narrower phrase to inspect results beyond GitHub's 1000-result search cap.")
     elif status == "ci_triage":
         lines = _ci_triage_lines(data)
     elif status == "skill_installed":
