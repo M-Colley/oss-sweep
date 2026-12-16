@@ -288,8 +288,12 @@ def _pr_feedback(data):
         if "error" in search:
             lines.append("GitHub search did not return a page.")
             return lines
-        lines.append(f"Search page {search['page']} reports {search['total_matches']} matching pull requests.")
+        lines.append(
+            f"Search page {search['page']} reports {search['total_matches']} matching pull requests in GitHub's index."
+        )
         lines.append(search["coverage"])
+        for match in search["skipped_author_matches"]:
+            lines.append(f"Skipped #{match['number']} by {match['author']}. {match['url']}")
         if search["incomplete_results"]:
             lines.append("GitHub reported incomplete search results.")
         if search["next_page"] is not None:

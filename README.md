@@ -238,7 +238,7 @@ python -m oss_sweep --json pr-feedback OWNER/REPO --author LOGIN --limit 10 --pa
 python -m oss_sweep pr-feedback OWNER/REPO --author LOGIN --pull-request 75 --pull-request 76
 ```
 
-GitHub search selects pull requests in every state by update time. `--limit` sets the number of pull requests per search page and defaults to five. Use the reported next search page with the same limit. GitHub can lag recent updates and caps search at 1,000 results.
+GitHub search selects pull requests in every state by update time. `--limit` sets the number of indexed pull requests per search page and defaults to five. Use the reported next search page with the same limit. GitHub can lag recent updates and caps search at 1,000 results. If GitHub returns a pull request from another author, the command lists it under `search.skipped_author_matches` and skips its feedback.
 
 Use `--pull-request NUMBER` to read a known PR directly before GitHub has indexed it. Repeat the option for up to 20 distinct PRs. Each PR must belong to the requested repository and author. The result covers the selected numbers.
 
