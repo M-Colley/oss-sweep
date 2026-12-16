@@ -42,7 +42,11 @@ class FixtureGitHub(GitHubClient):
         if path == f"/repos/{REPOSITORY}":
             return {"full_name": REPOSITORY, "private": False, "archived": False, "disabled": False}
         if path.startswith(f"/repos/{REPOSITORY}/issues/"):
-            return next(item for item in self.items if item["number"] == int(path.rsplit("/", 1)[-1]))
+            number = int(path.rsplit("/", 1)[-1])
+            item = next((item for item in self.items if item["number"] == number), None)
+            if item is None:
+                raise GitHubError("GitHub returned HTTP 404; no retry was made")
+            return item
         raise AssertionError(f"Unexpected synthetic request: {path}")
 
     def get_list(self, path, params=None):
@@ -140,6 +144,20 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.assertEqual(code, 0, report)
         self.assertEqual([item["issue"] for item in report["skipped"]], [4])
         self.assertEqual([task["issue"] for task in report["tasks"]], [2])
+
+    def test_missing_explicit_issue_does_not_hide_valid_issues(self):
+        for item in self.github.items:
+            item["assignees"] = []
+        with patch.object(self.github, "issue_pull_request_links", return_value=(None, None, [])):
+            code, report = self.invoke("issues", REPOSITORY, "--issue", "1", "--issue", "999", "--issue", "3",
+                                       "--skip-assigned", "--skip-linked-prs", "--dry-run")
+
+        self.assertEqual(code, 2, report)
+        self.assertEqual(report["issues_seen"], 2)
+        self.assertEqual([item["number"] for item in report["repositories"][0]["issues"]], [1, 3])
+        self.assertEqual(report["failures"], [{"repository": REPOSITORY, "issue": 999,
+                                               "error": "GitHub returned HTTP 404; no retry was made"}])
+        self.assertFalse(self.state.exists())
 
     def test_prepare_and_enqueue_skip_linked_issues_within_the_attempt_limit(self):
         url = f"https://github.com/{REPOSITORY}/pull/19"

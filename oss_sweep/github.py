@@ -24,6 +24,10 @@ class GitHubError(RuntimeError):
     pass
 
 
+class GitHubIssueReadError(GitHubError):
+    """An individual issue could not be read in a verified public repository."""
+
+
 class GitHubAccessError(GitHubError):
     """GitHub denied this request or asked the client to stop sending requests."""
 
@@ -714,9 +718,14 @@ class GitHubClient:
         validate_repo(repo)
         _integer(number, "Issue number", 1)
         self._active_public_repo(repo)
-        result = _normalized_issue(repo, self.get(f"/repos/{repo}/issues/{number}"))
-        if result["number"] != number:
-            raise GitHubError("Issue response does not match the requested number")
+        try:
+            result = _normalized_issue(repo, self.get(f"/repos/{repo}/issues/{number}"))
+            if result["number"] != number:
+                raise GitHubError("Issue response does not match the requested number")
+        except GitHubAccessError:
+            raise
+        except GitHubError as error:
+            raise GitHubIssueReadError(str(error)) from error
         return result
 
     def open_linked_pull_request(self, repo: str, number: int) -> str | None:
