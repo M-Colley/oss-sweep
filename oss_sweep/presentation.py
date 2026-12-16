@@ -597,6 +597,8 @@ def render(data: dict) -> str:
                     line += " into " + _text(item["base_branch"]) + " on " + _text(item["merged_at"][:10])
                 if item.get("source") == "title":
                     line += " (title mention)"
+                elif item.get("source") == "cross_repository":
+                    line += " (different repository)"
                 lines.append(line + ".")
             if len(references) > _LIST_LIMIT:
                 lines.append("Additional references are in the manifest or --json output.")
