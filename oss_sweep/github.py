@@ -1003,18 +1003,20 @@ class GitHubClient:
             return None
         if pr["__typename"] != "PullRequest" or pr["state"] not in ("OPEN", "CLOSED", "MERGED"):
             raise ValueError
-        if pr["state"] == "CLOSED":
-            return None
-        is_merged = pr["state"] == "MERGED"
+        state = pr["state"]
         try:
             url = _public_pull_request_url(pr)
             if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
                 raise ValueError
-            work_link = _IssueWorkLink(issue_url, allow_colon=is_merged, allow_related_checklist=not is_merged)
-            work_link.feed(pr["bodyHTML"])
-            work_link.close()
-            issue_number = issue_url.rsplit("/", 1)[1]
-            claims_work = work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)
+            claims_work = False
+            if state != "CLOSED":
+                work_link = _IssueWorkLink(
+                    issue_url, allow_colon=state == "MERGED", allow_related_checklist=state == "OPEN"
+                )
+                work_link.feed(pr["bodyHTML"])
+                work_link.close()
+                issue_number = issue_url.rsplit("/", 1)[1]
+                claims_work = work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)
             if not claims_work:
                 reference_link = _IssueReferenceLink(issue_url)
                 reference_link.feed(pr["bodyHTML"])
@@ -1027,7 +1029,7 @@ class GitHubClient:
             references.setdefault(url.casefold(), linked)
             return None
         except (AssertionError, AttributeError, GitHubError, KeyError, TypeError, ValueError):
-            if not is_merged:
+            if state == "OPEN":
                 raise
             return None
 
