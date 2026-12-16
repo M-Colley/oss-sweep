@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
-from oss_sweep.github import GitHubClient, GitHubError
+from oss_sweep.github import GitHubClient, GitHubError, GitHubRateLimitError
 
 
 REPOSITORY = "owner/example"
@@ -226,7 +226,21 @@ class GitHubIssuesTests(unittest.TestCase):
             get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["commentLimit"], 10)
 
-    def test_issue_comments_ignore_context_hidden_links_and_other_authors(self):
+    def test_issue_comment_reports_a_merged_reference_for_manual_review(self):
+        client = GitHubClient()
+        comment = rendered_comment(f"<p>This looks like it has already been handled. {pull_reference(12)} changed the workflow.</p>")
+        pr = pull_response(12, "maintainer", state="closed")
+        pr.update(merged=True, merged_at=STAMP)
+        pr["base"]["ref"] = "main"
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(comments=[comment])):
+            with patch.object(client, "get", return_value=pr) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [{
+                    "url": f"https://github.com/{REPOSITORY}/pull/12",
+                    "state": "MERGED", "source": "comment", "base_branch": "main", "merged_at": STAMP,
+                }]))
+            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+
+    def test_issue_comments_do_not_turn_contextual_links_into_work_claims(self):
         client = GitHubClient()
         comments = [
             rendered_comment(f"<p>See {pull_reference(11)} for context.</p>"),
@@ -248,12 +262,52 @@ class GitHubIssuesTests(unittest.TestCase):
         ]) as request:
             with patch.object(client, "get", side_effect=[
                 pull_response(18, "contributor", state="closed"), pull_response(17, "another-author"),
+                pull_response(20, "contributor"), pull_response(19, "contributor"), pull_response(11, "contributor"),
             ]) as get:
-                self.assertIsNone(client.open_linked_pull_request(REPOSITORY, 7))
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                    {"url": f"https://github.com/{REPOSITORY}/pull/{number}", "state": "OPEN", "source": "comment"}
+                    for number in (20, 19, 17, 11)
+                ]))
             self.assertEqual([call.args[0] for call in get.call_args_list],
-                             [f"/repos/{REPOSITORY}/pulls/18", f"/repos/{REPOSITORY}/pulls/17"])
+                             [f"/repos/{REPOSITORY}/pulls/{number}" for number in (18, 17, 20, 19, 11)])
         self.assertEqual([call.kwargs["payload"]["variables"]["readComments"] for call in request.call_args_list],
                          [True, False])
+
+    def test_comment_advice_lookup_failure_preserves_screening_and_uses_the_budget(self):
+        client = GitHubClient()
+        comments = [rendered_comment(f"<p>See {pull_reference(number)} for comparison.</p>") for number in range(11, 18)]
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(comments=comments)):
+            response = [GitHubError("GitHub returned HTTP 404"), *(pull_response(n, "writer") for n in range(16, 12, -1))]
+            with patch.object(client, "get", side_effect=response) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                    {"url": f"https://github.com/{REPOSITORY}/pull/{number}", "state": "OPEN", "source": "comment"}
+                    for number in range(16, 12, -1)
+                ]))
+            self.assertEqual(get.call_count, 5)
+
+    def test_confirmed_timeline_claim_takes_precedence_over_comment_references(self):
+        client = GitHubClient()
+        comment = rendered_comment(f"<p>See {pull_reference(401)} for context.</p>")
+        issue_url = f"https://github.com/{REPOSITORY}/issues/7"
+        first_page = pull_request_link_response(comments=[comment], next_cursor="more")
+        second_page = pull_request_link_response(timeline=[cross_reference(f'<p>Fixes <a href="{issue_url}">#7</a></p>')])
+        with patch.object(client, "_request_json", side_effect=[first_page, second_page]) as request:
+            with patch.object(client, "get", side_effect=GitHubRateLimitError("REST limit reached")) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7),
+                                 (f"https://github.com/{REPOSITORY}/pull/19", None, []))
+        self.assertEqual(request.call_count, 2)
+        get.assert_not_called()
+
+    def test_newest_confirmed_comment_claim_takes_precedence_over_older_comments(self):
+        client = GitHubClient()
+        old = rendered_comment("".join(f"<p>PR is up: {pull_reference(n)}</p>" for n in range(30, 36)))
+        new = rendered_comment(f"<p>PR is up: {pull_reference(12)}</p>", "writer")
+        response = pull_request_link_response(comments=[old, new])
+        with patch.object(client, "_request_json", return_value=response):
+            with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7),
+                                 (f"https://github.com/{REPOSITORY}/pull/12", None, []))
+        get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
 
     def test_issue_comment_and_description_share_the_pr_lookup_limit(self):
         client = GitHubClient()

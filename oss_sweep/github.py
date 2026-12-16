@@ -271,6 +271,7 @@ class _IssuePullRequests(_BodyLinks):
         self.from_comment = from_comment
         self.url = re.compile(rf"https://github\.com/{re.escape(repo)}/pull/([1-9][0-9]{{0,9}})", re.IGNORECASE)
         self.references = {}
+        self.comment_references = {}
         self.pending_announcement = None
         self.announcement_link_closed = False
 
@@ -301,12 +302,14 @@ class _IssuePullRequests(_BodyLinks):
         number = int(matched[1])
         if number > 2**31 - 1:
             return
+        claim = self._claim.search(self.prefix)
+        proposed = bool(claim and not self._negation.search(self.prefix[:claim.start()]))
         if self.from_comment:
+            if (not claim or proposed) and len(self.comment_references) < MAX_ISSUE_PR_LOOKUPS:
+                self.comment_references[number] = None
             if self._announcement.fullmatch(self.prefix) or self._claim.fullmatch(self.prefix.strip()):
                 self.pending_announcement = number
             return
-        claim = self._claim.search(self.prefix)
-        proposed = bool(claim and not self._negation.search(self.prefix[:claim.start()]))
         self._record(number, proposed)
 
     def _record(self, number, proposed):
@@ -768,6 +771,7 @@ class GitHubClient:
         after, seen_cursors = None, set()
         merged = None
         references = {}
+        checked, comment_references = {}, {}
         for _ in range(MAX_PR_REFERENCE_PAGES):
             result = self._request_json("/graphql", payload={
                 "query": _LINKED_PR_QUERY,
@@ -804,12 +808,15 @@ class GitHubClient:
                     if merged is None or linked_pr["merged_at"] > merged["merged_at"]:
                         merged = linked_pr
                 if after is None:
-                    linked_url = self._open_issue_pull_request(repo, issue, references)
+                    linked_url = self._open_issue_pull_request(repo, issue, references, checked, comment_references)
                     if linked_url:
                         return linked_url, None, []
                 page = timeline["pageInfo"]
                 if page["hasNextPage"] is False:
-                    return None, merged, [] if merged else list(references.values())
+                    if merged:
+                        return None, merged, []
+                    self._add_issue_comment_references(repo, references, checked, comment_references)
+                    return None, None, list(references.values())
                 after = page["endCursor"]
                 if page["hasNextPage"] is not True or not isinstance(after, str) or not 0 < len(after) <= 500:
                     raise ValueError
@@ -820,33 +827,48 @@ class GitHubClient:
                 raise GitHubError("GitHub did not provide verifiable public pull request link data") from None
         raise GitHubError("GitHub pull request reference search reached its page limit; inspect open pull requests manually")
 
-    def _open_issue_pull_request(self, repo, issue, references):
+    def _open_issue_pull_request(self, repo, issue, references, checked, comment_references):
         """Collect description references and return an open work claim."""
         links = _IssuePullRequests(repo)
         links.feed(issue["bodyHTML"])
         links.close()
         reporter = (issue["author"] or {}).get("login")
-        checked = {}
         for number, proposed in links.references.items():
             if not proposed and not reporter:
                 continue
             checked[number] = self._issue_reference_pull_request(repo, number)
-            url, author = checked[number]
-            if not url:
+            pr, author = checked[number]
+            if not pr or pr["state"] != "OPEN":
                 continue
             if proposed:
-                return url
+                return pr["url"]
             if reporter.casefold() == author:
-                references.setdefault(url.casefold(), {"state": "OPEN", "url": url})
-        for number, commenter in self._issue_comment_claims(repo, issue["comments"]["nodes"]):
+                references.setdefault(pr["url"].casefold(), pr)
+        for number, commenter in self._issue_comment_claims(repo, issue["comments"]["nodes"], comment_references):
             if number not in checked:
                 if len(checked) >= MAX_ISSUE_PR_LOOKUPS:
                     raise GitHubError("Issue links exceed the pull request lookup limit; inspect them manually")
                 checked[number] = self._issue_reference_pull_request(repo, number)
-            url, author = checked[number]
-            if url and author == commenter:
-                return url
+            pr, author = checked[number]
+            if pr and pr["state"] == "OPEN" and author == commenter:
+                return pr["url"]
         return None
+
+    def _add_issue_comment_references(self, repo, references, checked, comment_references):
+        for number in comment_references:
+            if number not in checked:
+                if len(checked) >= MAX_ISSUE_PR_LOOKUPS:
+                    continue
+                checked[number] = None, None
+                try:
+                    checked[number] = self._issue_reference_pull_request(repo, number)
+                except GitHubRateLimitError:
+                    raise
+                except (AttributeError, GitHubError, KeyError, TypeError, ValueError):
+                    continue
+            pr, _ = checked[number]
+            if pr:
+                references.setdefault(pr["url"].casefold(), {**pr, "source": "comment"})
 
     def _issue_reference_pull_request(self, repo, number):
         pr = self.get(f"/repos/{repo}/pulls/{number}")
@@ -859,10 +881,19 @@ class GitHubClient:
                 or pr["state"] not in ("open", "closed")):
             raise ValueError
         author = (pr["user"] or {}).get("login")
-        return url if pr["state"] == "open" else None, author.casefold() if isinstance(author, str) else None
+        result = None
+        if pr["state"] == "open":
+            result = {"url": url, "state": "OPEN"}
+        elif pr.get("merged") is True:
+            base, truncated = _issue_text(pr["base"]["ref"], "pull request base branch", 255)
+            if not base or truncated:
+                raise ValueError
+            result = {"url": url, "state": "MERGED", "base_branch": base,
+                      "merged_at": _issue_date(pr["merged_at"], "pull request merge timestamp")}
+        return result, author.casefold() if isinstance(author, str) else None
 
     @staticmethod
-    def _issue_comment_claims(repo, comments):
+    def _issue_comment_claims(repo, comments, references):
         if not isinstance(comments, list) or len(comments) > MAX_ISSUE_PR_COMMENTS:
             raise ValueError
         for comment in reversed(comments):
@@ -877,6 +908,7 @@ class GitHubClient:
             links = _IssuePullRequests(repo, from_comment=True)
             links.feed(comment["bodyHTML"])
             links.close()
+            references.update(links.comment_references)
             for number in links.references:
                 yield number, author.casefold()
 
