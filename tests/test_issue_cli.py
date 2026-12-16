@@ -37,10 +37,12 @@ class FixtureGitHub(GitHubClient):
         self.pages, self.snapshots, self.blobs = [], 0, 0
         self.snapshot_branches = []
         self.fail_page = None
+        self.repository_settings = {}
 
     def get(self, path, params=None):
         if path == f"/repos/{REPOSITORY}":
-            return {"full_name": REPOSITORY, "private": False, "archived": False, "disabled": False}
+            return {"full_name": REPOSITORY, "private": False, "archived": False, "disabled": False,
+                    **self.repository_settings}
         if path.startswith(f"/repos/{REPOSITORY}/issues/"):
             return next(item for item in self.items if item["number"] == int(path.rsplit("/", 1)[-1]))
         raise AssertionError(f"Unexpected synthetic request: {path}")
@@ -234,6 +236,38 @@ class IssueCLIIntegrationTests(unittest.TestCase):
         self.assertEqual(report["tasks"], [])
         self.assertEqual((self.github.snapshots, self.github.blobs), (0, 0))
         self.assertFalse(self.state.exists())
+
+    def test_link_screen_reports_repository_publication_hints(self):
+        cases = (
+            ({"has_pull_requests": False, "pull_request_creation_policy": "all"}, "has_pull_requests: false"),
+            ({"has_pull_requests": True, "pull_request_creation_policy": "collaborators_only"}, "collaborators_only"),
+        )
+        for settings, hint in cases:
+            with self.subTest(settings=settings):
+                self.github.repository_settings = settings
+                with patch.object(self.github, "issue_pull_request_links", return_value=(None, None, [])):
+                    code, report = self.invoke("issues", REPOSITORY, "--issue", "1",
+                                               "--skip-linked-prs", "--dry-run")
+                self.assertEqual(code, 0, report)
+                scan = report["repositories"][0]
+                self.assertEqual([issue["number"] for issue in scan["issues"]], [1])
+                self.assertIn(hint, scan["publication_hints"][0])
+                self.assertIn(hint, render(report))
+        self.assertFalse(self.state.exists())
+
+    def test_link_screen_continues_when_publication_hints_are_unavailable(self):
+        metadata = self.github.get(f"/repos/{REPOSITORY}")
+        with (
+            patch.object(self.github, "_active_public_repo",
+                         side_effect=[metadata, GitHubError("repository metadata unavailable")]),
+            patch.object(self.github, "issue_pull_request_links", return_value=(None, None, [])) as lookup,
+        ):
+            code, report = self.invoke("issues", REPOSITORY, "--issue", "1",
+                                       "--skip-linked-prs", "--dry-run")
+        self.assertEqual(code, 0, report)
+        lookup.assert_called_once_with(REPOSITORY, 1)
+        self.assertEqual([issue["number"] for issue in report["repositories"][0]["issues"]], [1])
+        self.assertIn("repository metadata unavailable", render(report))
 
     def test_visible_pr_reference_is_reported_without_skipping_the_issue(self):
         issue_url = f"https://github.com/{REPOSITORY}/issues/1"

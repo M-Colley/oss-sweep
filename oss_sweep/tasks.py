@@ -275,7 +275,7 @@ def campaign_hints(files: list[dict], kind: str, target: str) -> list[str]:
     return ["Require a regression test that fails before the patch and passes after; no repository tests have been run."]
 
 
-def _publication_hints(metadata: dict) -> list[str]:
+def publication_hints(metadata: dict) -> list[str]:
     """Report GitHub settings that restrict who can open pull requests."""
     if metadata.get("has_pull_requests") is False:
         return ["GitHub reports that pull requests are turned off for this repository (has_pull_requests: false)."]
@@ -379,7 +379,7 @@ def prepare_task(client, repo: str, kind: str, objective: str, target: str,
             "kind": kind, "target": target, "objective": objective.strip(),
             "files": files, "omitted": omitted, "tree_truncated": bool(tree.get("truncated", False)),
             "validation_status": "not_run",
-            "hints": _publication_hints(metadata) + campaign_hints(files, kind, target),
+            "hints": publication_hints(metadata) + campaign_hints(files, kind, target),
             "created_at": datetime.now(timezone.utc).isoformat(), **snapshot_options}
     task["id"] = task_id(task)
     validate_task(task, limits["max_context_bytes"])

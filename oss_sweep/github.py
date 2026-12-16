@@ -605,6 +605,7 @@ class GitHubClient:
         name = metadata.get("full_name", repo)
         if not isinstance(name, str) or name.casefold() != repo.casefold():
             raise GitHubError("Repository metadata does not match the requested repository")
+        return metadata
 
     def issues(self, repo: str, *, state="open", labels=(), limit=50,
                start_page=1, start_offset=0, max_pages=MAX_ISSUE_PAGES,
