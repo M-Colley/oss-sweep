@@ -208,7 +208,7 @@ When the scan finds no confirmed work claim for an issue, `pull_request_referenc
 
 Add `--include-pr-title-references` with `--skip-linked-prs` to also find bare issue numbers such as `(#31)` in open PR titles. The advisory reads up to 100 of the most recently updated open PR titles per repository. JSON marks these references with `"source": "title"`. Review the linked PR before starting a patch.
 
-`--skip-linked-prs` also uses the remaining PR lookup capacity to show open and merged pull requests cited in visible issue comments. Read these references before starting work. JSON marks them with `"source": "comment"`.
+`--skip-linked-prs` also uses the remaining PR lookup capacity to show open and merged pull requests cited in visible issue comments. Read these references before starting work. JSON marks them with `"source": "comment"`. The first issue query also checks up to five direct references to commits in the issue repository and up to three associated PRs per commit. It reports public open or merged PRs in the same repository with `"source": "commit"`.
 
 Repeated `--prepare` batches skip previously prepared issues, advancing to later work. `--enqueue` can reuse and queue prepared tasks that have not yet been enqueued without rebuilding their source context. Such tasks keep their original issue/source snapshot; a comment update does not automatically create another job. Use `--refresh` explicitly to regenerate context and pin source again.
 

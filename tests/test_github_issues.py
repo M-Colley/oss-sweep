@@ -34,11 +34,12 @@ class FakeResponse(io.BytesIO):
     status = 200
 
 
-def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="", reporter=None, comments=()):
+def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="", reporter=None, comments=(), commits=()):
     return {"data": {"repository": {"isPrivate": False, "isArchived": False, "isDisabled": False,
                 "issue": {"url": f"https://github.com/{REPOSITORY}/issues/7", "bodyHTML": body,
                           "author": {"login": reporter} if reporter else None,
                           "comments": {"nodes": list(comments)},
+                          "commitReferences": {"nodes": list(commits)},
                           "closedByPullRequestsReferences": {"nodes": list(closing)},
                           "timelineItems": {"nodes": list(timeline), "pageInfo": {
                               "hasNextPage": next_cursor is not None, "endCursor": next_cursor}}}}}}
@@ -64,6 +65,14 @@ def cross_reference(body_html, number=19, state="OPEN", repository=REPOSITORY,
                        "url": f"https://github.com/{repository}/pull/{number}", "bodyHTML": body_html, "title": title,
                        "baseRefName": base_branch, "mergedAt": merged_at,
                        "repository": {"nameWithOwner": repository, "isPrivate": False}}}
+
+
+def commit_reference(*pulls, repository=REPOSITORY, direct=True):
+    source = {"nameWithOwner": repository, "isPrivate": False}
+    return {"__typename": "ReferencedEvent", "isDirectReference": direct,
+            "isCrossRepository": repository != REPOSITORY, "commitRepository": source,
+            "commit": {"oid": "a" * 40, "repository": source,
+                       "associatedPullRequests": {"nodes": list(pulls)}}}
 
 
 class GitHubIssuesTests(unittest.TestCase):
@@ -130,6 +139,74 @@ class GitHubIssuesTests(unittest.TestCase):
         ]) as request:
             self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["after"], "next-page")
+
+    def test_issue_commit_references_show_associated_prs_after_strict_scan(self):
+        client = GitHubClient()
+        merged = cross_reference("", 238, state="MERGED", merged_at=STAMP)["source"]
+        open_pr = cross_reference("", 239)["source"]
+        closed_pr = cross_reference("", 240, state="CLOSED")["source"]
+        foreign_pr = cross_reference("", 241, repository="other/project")["source"]
+        malformed_pr = {**open_pr, "url": "https://github.com/owner/example/pull/99"}
+        commits = [
+            commit_reference(merged, closed_pr, malformed_pr),
+            commit_reference(merged, open_pr, foreign_pr),
+            commit_reference(cross_reference("", 242)["source"], repository="someone/example"),
+            commit_reference(cross_reference("", 243)["source"], direct=False),
+            {"__typename": "ReferencedEvent", "isCrossRepository": False, "commit": None},
+        ]
+        first_page = pull_request_link_response(commits=commits, next_cursor="later")
+        empty_page = pull_request_link_response()
+        anchor = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
+        claim_page = pull_request_link_response(timeline=[cross_reference(f"<p>Fixes {anchor}.</p>")])
+        with patch.object(client, "_request_json", side_effect=[first_page, empty_page, first_page, claim_page]) as request:
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                {"state": "MERGED", "url": merged["url"], "source": "commit",
+                 "base_branch": "develop", "merged_at": STAMP},
+                {"state": "OPEN", "url": open_pr["url"], "source": "commit"},
+            ]))
+            first_query = request.call_args_list[0].kwargs["payload"]
+            self.assertIn("itemTypes: [REFERENCED_EVENT]", first_query["query"])
+            self.assertIn("associatedPullRequests", first_query["query"])
+            self.assertFalse(request.call_args.kwargs["payload"]["variables"]["readComments"])
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7),
+                             (f"https://github.com/{REPOSITORY}/pull/19", None, []))
+            self.assertEqual(request.call_count, 4)
+
+    def test_issue_commit_references_ignore_oversized_optional_connections(self):
+        client = GitHubClient()
+        pr = cross_reference("", 239)["source"]
+        oversized_timeline = pull_request_link_response(commits=[commit_reference(pr)] * 6)
+        oversized_pulls = pull_request_link_response(commits=[commit_reference(*([pr] * 4))])
+        with patch.object(client, "_request_json", side_effect=[oversized_timeline, oversized_pulls]):
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, []))
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, []))
+
+    def test_issue_commit_reference_errors_do_not_hide_other_evidence(self):
+        client = GitHubClient()
+        anchor = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
+        pr = cross_reference("", 239)["source"]
+        response = pull_request_link_response(commits=[commit_reference(pr)], timeline=[
+            cross_reference(f"<p>See {anchor}.</p>"),
+        ])
+        optional_error = {"path": ["repository", "issue", "commitReferences", "nodes", 0, "commit"]}
+        strict_error = {"path": ["repository", "issue", "timelineItems"]}
+        with patch.object(client, "_request_json", side_effect=[
+            {**response, "errors": [optional_error]},
+            {**response, "errors": [optional_error, strict_error]},
+        ]):
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/19"},
+            ]))
+            with self.assertRaises(GitHubError):
+                client.issue_pull_request_links(REPOSITORY, 7)
+
+        response["errors"] = [{**optional_error, "extensions": {"code": "RATE_LIMITED"}}]
+        client._opener = Mock()
+        client._opener.open.return_value = FakeResponse(json.dumps(response).encode())
+        with patch.dict("os.environ", {"GH_TOKEN": "test-token"}, clear=True):
+            with self.assertRaises(GitHubRateLimitError):
+                client.issue_pull_request_links(REPOSITORY, 7)
+        client._opener.open.assert_called_once()
 
     def test_checked_related_issue_template_marks_open_work(self):
         client = GitHubClient()
