@@ -45,7 +45,10 @@ jobs:
           git -C source rev-parse HEAD
           cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_JUPEDSIM=OFF -DENABLE_OSG=OFF -DENABLE_JAVA_BINDINGS=OFF -DCCACHE_SUPPORT=OFF
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build --target sumo-gui --parallel 4
+          cmake --build build --target sumo-gui install_dll --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & source/bin/sumo-gui.exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Exercise recent view settings
         shell: pwsh
         env:
