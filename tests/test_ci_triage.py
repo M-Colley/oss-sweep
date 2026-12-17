@@ -1,5 +1,6 @@
 import io
 import json
+import re
 import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
@@ -10,6 +11,8 @@ from oss_sweep.github import GitHubError
 
 HEAD = "a" * 40
 BASE_SHA = "b" * 40
+OLDER_SHA = "c" * 40
+HEADS = {7: HEAD, 8: "d" * 40}
 REPO = "o/r"
 PR_HEAD = {"sha": HEAD, "ref": "patch", "repo": {"id": 9, "owner": {"login": "fork"}}}
 PR_CREATED = "2026-12-01T12:00:00Z"
@@ -55,7 +58,10 @@ def workflow(name, conclusion, id_, **overrides):
 
 
 class FakeGitHub:
-    """Serves canned API responses and records calls. Honors per_page and page."""
+    """Serves canned API responses and records calls. Honors per_page and page.
+
+    The pull requests in HEADS share their files and head check results.
+    """
 
     def __init__(
         self,
@@ -93,10 +99,13 @@ class FakeGitHub:
 
     def __call__(self, path, params):
         self.calls.append((path, dict(params)))
-        if path == f"repos/{REPO}/pulls/7":
+        pull = re.fullmatch(rf"repos/{REPO}/pulls/(\d+)(/files)?", path)
+        if pull and pull[2]:
+            return self._page(self.files, params)
+        if pull:
             return {
-                "html_url": f"https://github.com/{REPO}/pull/7",
-                "head": PR_HEAD,
+                "html_url": f"https://github.com/{REPO}/pull/{pull[1]}",
+                "head": {**PR_HEAD, "sha": HEADS[int(pull[1])]},
                 "base": {"ref": "main"},
                 "created_at": PR_CREATED,
             }
@@ -104,16 +113,13 @@ class FakeGitHub:
             assert params["head"] == "fork:patch" and params["state"] == "all"
             return self._page(self.head_pulls, params)
         if path == f"repos/{REPO}/actions/runs":
-            assert params["head_sha"] == HEAD
+            assert params["head_sha"] in HEADS.values()
             return {"workflow_runs": self._page(self.workflow_runs, params)}
-        if path == f"repos/{REPO}/pulls/7/files":
-            return self._page(self.files, params)
         if path == f"repos/{REPO}/commits":
             assert params == {"sha": "main", "per_page": 5}, params
             return [{"sha": sha} for sha, _, _ in self.history]
-        for ref, runs, statuses in [(HEAD, self.head_runs, self.head_statuses)] + [
-            (sha, r, st) for sha, r, st in self.history
-        ]:
+        heads = [(sha, self.head_runs, self.head_statuses) for sha in HEADS.values()]
+        for ref, runs, statuses in heads + self.history:
             if path == f"repos/{REPO}/commits/{ref}/check-runs":
                 return {"check_runs": self._page(runs, params)}
             if path == f"repos/{REPO}/commits/{ref}/status":
@@ -675,6 +681,39 @@ class PaginationTests(unittest.TestCase):
         )
 
 
+class BatchTests(unittest.TestCase):
+    def test_prs_of_one_repository_share_base_responses(self):
+        status = {"context": "ci", "state": "failure"}
+        fake = FakeGitHub(
+            head_runs=[run("t")],
+            head_statuses=[status],
+            history=[(BASE_SHA, [], []), (OLDER_SHA, [run("t")], [status])],
+        )
+        references = [f"{REPO}#7", f"{REPO}#8"]
+        batch = ci_triage.triage(references, fake)["reports"]
+        requested = [path for path, _ in fake.calls]
+        self.assertEqual(requested.count(f"repos/{REPO}/commits"), 1)
+        for sha in (BASE_SHA, OLDER_SHA):
+            for kind in ("check-runs", "status"):
+                path = f"repos/{REPO}/commits/{sha}/{kind}"
+                self.assertEqual(requested.count(path), 1, path)
+        single = [ci_triage.triage([ref], fake)["reports"][0] for ref in references]
+        self.assertEqual(batch, single)
+
+    def test_failed_base_response_is_requested_again(self):
+        good = FakeGitHub(head_runs=[run("t")], base_runs=[run("t")])
+        errors = [GitHubError("A GitHub request timed out.")]
+
+        def fetch(path, params):
+            if path == f"repos/{REPO}/commits" and errors:
+                raise errors.pop()
+            return good(path, params)
+
+        first, second = ci_triage.triage([f"{REPO}#7", f"{REPO}#8"], fetch)["reports"]
+        self.assertEqual(first["error"], "A GitHub request timed out.")
+        self.assertEqual(second["failing"][0]["verdict"], "also_fails_on_base")
+
+
 class SanitizeTests(unittest.TestCase):
     def test_strips_escapes_and_caps(self):
         text = ci_triage.sanitize("\x1b[31mred\x1b[0m\x07 bell\x00\nline\u202e")
@@ -718,7 +757,7 @@ class ErrorTests(unittest.TestCase):
         ):
             with self.subTest(fields=fields):
 
-                def fetch(path, params):
+                def fetch(path, params, fields=fields):
                     return fields if path == "repos/x/y/pulls/1" else good(path, params)
 
                 result = ci_triage.triage(["x/y#1", f"{REPO}#7"], fetch)

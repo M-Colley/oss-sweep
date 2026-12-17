@@ -74,6 +74,8 @@ python -m oss_sweep ci-triage OWNER/REPO#123
 python -m oss_sweep --json ci-triage https://github.com/OWNER/REPO/pull/123
 ```
 
+Pass several pull requests of one repository in one call. The call then reads each base commit once.
+
 Each failing check gets one verdict, such as `added_lines`, `also_fails_on_base` or `no_baseline`. A verdict guides the next inspection and does not prove the cause of a failure. See the [workflow notes](skills/oss-sweep/references/workflows.md#triage-failing-checks-on-a-pull-request).
 
 ## Use it as an agent skill

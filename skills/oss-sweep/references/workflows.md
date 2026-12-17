@@ -140,6 +140,8 @@ Classify each failing check before fixing anything. The command is read-only. It
 python LAUNCHER --json ci-triage OWNER/REPO#N
 ```
 
+Pass all pull requests of one repository in one call. The call reads each base commit once, so every pull request is compared with the same base results.
+
 The `workflow_attention` list shows the latest workflows on the exact PR head that failed at startup or require action, including fork workflows waiting for approval. Each entry includes the Actions run URL. These workflows can appear before GitHub creates a check run. For runs without a PR link, the command checks that a single PR uses that head.
 
 Verdicts, first match wins:

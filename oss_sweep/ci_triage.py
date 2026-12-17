@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import unicodedata
+from functools import cache
 from urllib.parse import urlencode
 
 from .github import GitHubError, validate_repo
@@ -138,6 +139,16 @@ def gh_fetch(path, params):
         return json.loads(result.stdout)
     except (ValueError, UnicodeError, RecursionError):
         raise GitHubError("GitHub returned malformed JSON.") from None
+
+
+def _memoize(fetch):
+    """Return a fetch that sends each distinct request once. Errors are not kept."""
+
+    @cache
+    def read(path, params):
+        return fetch(path, dict(params))
+
+    return lambda path, params: read(path, tuple(sorted(params.items())))
 
 
 def _pages(fetch, path, params, key, max_pages, warnings):
@@ -529,8 +540,13 @@ def _workflow_attention(fetch, repo, number, pr, warnings):
     ]
 
 
-def triage_pr(repo, number, fetch):
-    """Classify failing checks and report workflow startup or approval issues."""
+def triage_pr(repo, number, fetch, *, shared_fetch=None):
+    """Classify failing checks and report workflow startup or approval issues.
+
+    shared_fetch reads what pull requests of one repository have in common. Pass a
+    memoized one to triage several of them. It defaults to fetch.
+    """
+    shared_fetch = shared_fetch or fetch
     warnings = []
     pr = fetch(f"repos/{repo}/pulls/{number}", {})
     head_metadata = pr.get("head") if isinstance(pr, dict) else None
@@ -572,7 +588,7 @@ def triage_pr(repo, number, fetch):
         and isinstance(item.get("context"), str)
     ]
     base_sha, run_base, status_base = _base_lookup(
-        fetch,
+        shared_fetch,
         repo,
         base_ref,
         [run["name"] for run in failing_runs],
@@ -669,13 +685,15 @@ def triage(references, fetch=None):
     """Parse references, then classify each pull request. Calls GitHub with GET only.
 
     A GitHub error on one pull request becomes an error entry for that pull request.
+    Pull requests of one repository share the responses for its base commits.
     """
     parsed = [parse_pr_reference(reference) for reference in references]
     fetch = fetch or gh_fetch
+    shared_fetch = _memoize(fetch)
     reports = []
     for repo, number in parsed:
         try:
-            reports.append(triage_pr(repo, number, fetch))
+            reports.append(triage_pr(repo, number, fetch, shared_fetch=shared_fetch))
         except GitHubError as error:
             reports.append(
                 {"pr": f"{repo}#{number}", "error": sanitize(str(error), 400)}
