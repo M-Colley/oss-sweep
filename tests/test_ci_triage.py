@@ -82,6 +82,7 @@ class FakeGitHub:
         history=None,
         workflow_runs=(),
         head_pulls=None,
+        peers=(),
     ):
         self.calls = []
         self.files = (
@@ -97,6 +98,9 @@ class FakeGitHub:
         self.head_pulls = (
             [{"number": 7, "head": PR_HEAD}] if head_pulls is None else head_pulls
         )
+        # Pull requests for the peer comparison, newest first:
+        # (number, author, check runs, statuses).
+        self.peers = list(peers)
         # Base commits, newest first: (sha, check runs, statuses).
         self.history = history or [(BASE_SHA, self.base_runs, self.base_statuses)]
 
@@ -116,7 +120,16 @@ class FakeGitHub:
                 "head": {**PR_HEAD, "sha": HEADS[int(pull[1])]},
                 "base": {"ref": "main"},
                 "created_at": PR_CREATED,
+                "user": {"login": "me"},
             }
+        if path == f"repos/{REPO}/pulls" and "sort" in params:
+            order = (params["state"], params["sort"], params["direction"])
+            assert order == ("all", "created", "desc"), params
+            pulls = [
+                {"number": n, "user": {"login": author}, "head": {"sha": peer_sha(n)}}
+                for n, author, _, _ in self.peers
+            ]
+            return self._page(pulls, params)
         if path == f"repos/{REPO}/pulls":
             assert params["head"] == "fork:patch" and params["state"] == "all"
             return self._page(self.head_pulls, params)
@@ -127,7 +140,8 @@ class FakeGitHub:
             assert params == {"sha": "main", "per_page": 5}, params
             return [{"sha": sha} for sha, _, _ in self.history]
         heads = [(sha, self.head_runs, self.head_statuses) for sha in HEADS.values()]
-        for ref, runs, statuses in heads + self.history:
+        peers = [(peer_sha(n), runs, statuses) for n, _, runs, statuses in self.peers]
+        for ref, runs, statuses in heads + self.history + peers:
             if path == f"repos/{REPO}/commits/{ref}/check-runs":
                 return {"check_runs": self._page(runs, params)}
             if path == f"repos/{REPO}/commits/{ref}/status":
@@ -139,8 +153,12 @@ class FakeGitHub:
         raise AssertionError(path)
 
 
-def report(fake):
-    return ci_triage.triage([f"{REPO}#7"], fake)["reports"][0]
+def peer_sha(number):
+    return f"{number:040x}"
+
+
+def report(fake, **options):
+    return ci_triage.triage([f"{REPO}#7"], fake, **options)["reports"][0]
 
 
 class WorkflowAttentionTests(unittest.TestCase):
@@ -799,6 +817,166 @@ class StaleRunTests(unittest.TestCase):
         self.assertEqual((item["kind"], item["verdict"]), ("status", "stale_pr_run"))
 
 
+class PeerTests(unittest.TestCase):
+    NOW = "2026-12-16T12:00:00Z"
+
+    def peer(self, number, conclusion="failure", author="other", at=NOW, name="lint"):
+        return number, author, [run(name, conclusion, at=at)], []
+
+    def github(self, *peers, name="lint", **responses):
+        return FakeGitHub(head_runs=[run(name, at=self.NOW)], peers=peers, **responses)
+
+    def one(self, fake, peer_prs=5):
+        return report(fake, peer_prs=peer_prs)["failing"][0]
+
+    def test_verdict_needs_two_failing_peers_and_a_majority(self):
+        failed, passed = [12, 11], [10, 9]
+        for conclusions, peers, verdict in (
+            (
+                ["failure", "timed_out", "success"],
+                {"failing": failed, "passing": [10]},
+                "fails_on_peer_prs",
+            ),
+            (
+                ["failure", "failure", "success", "success"],
+                {"failing": failed, "passing": passed},
+                "no_baseline",
+            ),
+            (
+                ["failure", "timed_out", "skipped", "neutral"],
+                {"failing": failed, "passing": []},
+                "fails_on_peer_prs",
+            ),
+            (
+                ["cancelled", "failure"],
+                {"failing": [11], "passing": []},
+                "no_baseline",
+            ),
+            ([], {"failing": [], "passing": []}, "no_baseline"),
+        ):
+            with self.subTest(conclusions=conclusions):
+                item = self.one(
+                    self.github(
+                        *(self.peer(12 - i, c) for i, c in enumerate(conclusions))
+                    )
+                )
+                self.assertEqual((item["peers"], item["verdict"]), (peers, verdict))
+
+    def test_only_the_latest_pull_requests_by_other_authors_count(self):
+        fake = self.github(
+            self.peer(14, "success", author=None),
+            self.peer(13, "success", author="me"),
+            self.peer(12),
+            self.peer(11, "success", author="me"),
+            self.peer(10),
+            self.peer(9, "success"),
+        )
+        item = self.one(fake, peer_prs=2)
+        self.assertEqual(item["peers"], {"failing": [12, 10], "passing": []})
+        for number in (14, 13, 11, 9):
+            self.assertFalse(any(peer_sha(number) in path for path, _ in fake.calls))
+
+    def test_pull_request_with_the_same_head_is_not_compared(self):
+        fake = self.github(self.peer(12), self.peer(11))
+
+        def fetch(path, params):
+            data = fake(path, params)
+            if "sort" in params:
+                data[0]["head"]["sha"] = HEAD
+            return data
+
+        item = self.one(fetch)
+        self.assertEqual(item["peers"], {"failing": [11], "passing": []})
+
+    def test_failure_wins_when_a_peer_has_several_results(self):
+        runs = [
+            run("lint", "success", id_=5, at=self.NOW),
+            run("lint", id_=6, at=self.NOW),
+        ]
+        item = self.one(self.github((12, "other", runs, [])))
+        self.assertEqual(item["peers"], {"failing": [12], "passing": []})
+
+    def test_results_more_than_90_days_apart_are_not_compared(self):
+        for at, failing in (
+            ("2026-09-17T12:00:00Z", [12]),
+            ("2026-09-17T11:59:59Z", []),
+            ("2027-03-16T12:00:00Z", [12]),
+            ("2027-03-16T12:00:01Z", []),
+            (None, []),
+        ):
+            with self.subTest(at=at):
+                item = self.one(self.github(self.peer(12, at=at)))
+                self.assertEqual(item["peers"]["failing"], failing)
+
+    def test_peers_are_read_only_on_request_and_without_an_equivalent_base_result(self):
+        for responses, peer_prs in (
+            ({}, 0),
+            ({"base_runs": [run("lint", "success")]}, 5),
+            ({"base_runs": [run("lint")]}, 5),
+        ):
+            with self.subTest(responses=responses, peer_prs=peer_prs):
+                fake = self.github(self.peer(12), **responses)
+                self.assertNotIn("peers", self.one(fake, peer_prs))
+                self.assertFalse(any("sort" in params for _, params in fake.calls))
+
+    def test_peers_outrank_a_workflow_match(self):
+        name = "R-CMD-check / ubuntu-latest (release)"
+        for conclusion, without_peers in (
+            ("failure", "workflow_fails_on_base"),
+            ("success", "no_baseline"),
+        ):
+            with self.subTest(base=conclusion):
+                peers = [self.peer(number, name=name) for number in (12, 11)]
+                base = run("R-CMD-check / ubuntu-latest", conclusion)
+                fake = self.github(*peers, name=name, base_runs=[base])
+                self.assertEqual(self.one(fake, 0)["verdict"], without_peers)
+                self.assertEqual(self.one(fake)["verdict"], "fails_on_peer_prs")
+
+    def test_commit_statuses_are_compared_with_peer_statuses(self):
+        status = {"context": "ci", "state": "error", "updated_at": self.NOW}
+        peers = [(number, "other", [], [status]) for number in (12, 11)]
+        item = self.one(FakeGitHub(head_statuses=[status], peers=peers))
+        self.assertEqual(
+            (item["kind"], item["peers"]["failing"], item["verdict"]),
+            ("status", [12, 11], "fails_on_peer_prs"),
+        )
+
+    def test_github_error_only_drops_the_comparison(self):
+        status = {"context": "ci", "state": "error", "updated_at": self.NOW}
+        fake = self.github(self.peer(12), head_statuses=[status])
+
+        def fetch(path, params):
+            if peer_sha(12) in path:
+                raise GitHubError("GitHub refused the request.")
+            return fake(path, params)
+
+        result = report(fetch, peer_prs=5)
+        self.assertEqual(result["failing"][0]["verdict"], "no_baseline")
+        self.assertNotIn("peers", result["failing"][0])
+        self.assertEqual(
+            result["warnings"],
+            ["Could not compare with other pull requests: GitHub refused the request."],
+        )
+
+    def test_search_for_peers_is_bounded(self):
+        own = [(n, "me", [], []) for n in range(999, 999 - 100 * 4, -1)]
+        fake = self.github(*own)
+        result = report(fake, peer_prs=5)
+        pages = [params["page"] for _, params in fake.calls if "sort" in params]
+        self.assertEqual(pages, [1, 2, 3])
+        self.assertEqual(len(result["warnings"]), 1)
+        fake = self.github(self.peer(1000), *own)
+        result = report(fake, peer_prs=1)
+        pages = [params["page"] for _, params in fake.calls if "sort" in params]
+        self.assertEqual(pages, [1])
+        self.assertNotIn("warnings", result)
+
+    def test_number_of_peers_is_validated(self):
+        for value in (-1, 21, True, "5"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                report(self.github(), peer_prs=value)
+
+
 class PaginationTests(unittest.TestCase):
     def test_stops_at_short_page(self):
         files = [{"filename": f"f{i}", "patch": "@@ -1 +1 @@\n+x"} for i in range(150)]
@@ -866,6 +1044,16 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual(requested.count(path), 1, path)
         single = [ci_triage.triage([ref], fake)["reports"][0] for ref in references]
         self.assertEqual(batch, single)
+
+    def test_prs_of_one_repository_share_peer_responses(self):
+        fake = FakeGitHub(
+            head_runs=[run("lint")], peers=[(12, "other", [run("lint")], [])]
+        )
+        ci_triage.triage([f"{REPO}#7", f"{REPO}#8"], fake, peer_prs=5)
+        requested = [path for path, _ in fake.calls]
+        self.assertEqual(requested.count(f"repos/{REPO}/pulls"), 1)
+        path = f"repos/{REPO}/commits/{peer_sha(12)}/check-runs"
+        self.assertEqual(requested.count(path), 1)
 
     def test_failed_base_response_is_requested_again(self):
         good = FakeGitHub(head_runs=[run("t")], base_runs=[run("t")])
@@ -1006,6 +1194,8 @@ class CliTests(unittest.TestCase):
             self.assertEqual(main(["ci-triage", f"{REPO}#7"]), 0)
         self.assertIn("also_fails_on_base | test | base: failure", out.getvalue())
         self.assertIn("compare details before dismissing", out.getvalue())
+        for verdict in ci_triage.VERDICTS:
+            self.assertIn(f"{verdict} = ", out.getvalue())
 
     def test_readable_output_shows_why_a_failure_is_stale(self):
         failed, passed = "2026-12-09T12:00:00Z", "2026-12-16T12:00:00Z"
@@ -1021,6 +1211,32 @@ class CliTests(unittest.TestCase):
             f" | failed {failed}, base passed {passed}",
             out.getvalue(),
         )
+
+    def test_peer_comparison_option(self):
+        now = "2026-12-16T12:00:00Z"
+        fake = FakeGitHub(
+            head_runs=[run("lint", at=now), run("old", id_=2, at=now)],
+            peers=[
+                (12, "other", [run("lint", at=now)], []),
+                (11, "other", [run("lint", "success", at=now)], []),
+                (10, "other", [run("lint", at=now)], []),
+            ],
+        )
+        command = ["ci-triage", "--peer-prs", "3", f"{REPO}#7"]
+        out = io.StringIO()
+        with patch("oss_sweep.ci_triage.gh_fetch", fake), redirect_stdout(out):
+            self.assertEqual(main(command), 0)
+        self.assertRegex(
+            out.getvalue(),
+            r"fails_on_peer_prs \| lint .* peers: 2 of 3 fail \(failing #12, #10; passing #11\)",
+        )
+        self.assertRegex(
+            out.getvalue(), r"no_baseline \| old .* peers: no recent result"
+        )
+        err = io.StringIO()
+        with patch("sys.stderr", err):
+            self.assertEqual(main(["ci-triage", "--peer-prs", "21", f"{REPO}#7"]), 2)
+        self.assertIn("--peer-prs must be between 0 and 20", err.getvalue())
 
     def test_error_entry_exits_2_after_printing_others(self):
         good = FakeGitHub(head_runs=[run("t")])

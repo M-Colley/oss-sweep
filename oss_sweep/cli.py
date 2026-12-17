@@ -1118,6 +1118,8 @@ def _parser():
     alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
     triage = commands.add_parser("ci-triage", help="Classify failing checks on pull requests against the base branch (read-only)")
     triage.add_argument("prs", nargs="+", metavar="PR", help="OWNER/REPO#N or https://github.com/OWNER/REPO/pull/N")
+    triage.add_argument("--peer-prs", type=int, default=0, metavar="N",
+                        help="Compare checks without a base result with the N latest PRs by other authors (default 0, at most 20)")
     fleet = commands.add_parser("fleet", help="Partition a text inventory into stable per-PC repository lists")
     fleet.add_argument("inventory", type=Path)
     fleet.add_argument("--workers", type=int, required=True)
@@ -1305,7 +1307,7 @@ def main(argv=None, *, managed_launcher=None):
             _emit({"status": "inbox", "alerts": AlertStore(state).list(active_only=not args.all)})
             return 0
         if args.command == "ci-triage":
-            result = ci_triage.triage(args.prs)
+            result = ci_triage.triage(args.prs, peer_prs=args.peer_prs)
             _emit(result)
             return 2 if any("error" in report for report in result["reports"]) else 0
         if args.command == "fleet":

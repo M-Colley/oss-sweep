@@ -6,8 +6,9 @@ import re
 import subprocess
 import sys
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import cache
+from itertools import islice
 from typing import NamedTuple
 from urllib.parse import urlencode
 
@@ -27,12 +28,17 @@ FAILING_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "err
 WORKFLOW_ATTENTION = ("startup_failure", "action_required")
 PR_WORKFLOW_EVENTS = ("pull_request", "pull_request_target")
 BASE_COMMITS = 5
+PEER_PAGES = 3
+MAX_PEER_PRS = 20
+# GitHub deletes Actions logs after 90 days by default, so older results cannot be compared.
+PEER_MAX_AGE = timedelta(days=90)
 VERDICTS = (
     "added_lines",
     "also_fails_on_base",
     "unchanged_lines_only",
     "stale_pr_run",
     "only_on_pr",
+    "fails_on_peer_prs",
     "workflow_fails_on_base",
     "no_baseline",
 )
@@ -173,9 +179,8 @@ def _memoize(fetch):
     return lambda path, params: read(path, tuple(sorted(params.items())))
 
 
-def _pages(fetch, path, params, key, max_pages, warnings):
-    """Collect list items across pages. Stop at a short page or at the page cap."""
-    items = []
+def _iter_pages(fetch, path, params, key, max_pages, warnings):
+    """Yield list items across pages. Stop at a short page or at the page cap."""
     for page in range(1, max_pages + 1):
         data = fetch(path, {**params, "per_page": PER_PAGE, "page": page})
         batch = data.get(key) if isinstance(data, dict) and key else data
@@ -184,13 +189,16 @@ def _pages(fetch, path, params, key, max_pages, warnings):
                 f"GitHub returned an unexpected response for {sanitize(path, 120)}."
             )
         batch = [item for item in batch if isinstance(item, dict)]
-        items.extend(batch)
+        yield from batch
         if len(batch) < PER_PAGE:
-            return items
+            return
     warnings.append(
         f"Stopped after {max_pages} pages of {sanitize(path, 120)}; later items were not read."
     )
-    return items
+
+
+def _pages(*args):
+    return list(_iter_pages(*args))
 
 
 def _check_runs(fetch, repo, sha, warnings):
@@ -244,14 +252,15 @@ def _diff(fetch, repo, number, warnings):
     return changed, unknown
 
 
-def _failing(runs):
+def _completed(runs, conclusions):
+    """Select the completed runs with a name and one of the given conclusions."""
     return [
         run
         for run in runs
         if run.get("status") == "completed"
         and isinstance(run.get("name"), str)
         and isinstance(run.get("conclusion"), str)
-        and run["conclusion"] in FAILING_CONCLUSIONS
+        and run["conclusion"] in conclusions
     ]
 
 
@@ -292,8 +301,11 @@ def _possibly_truncated(run, annotations):
     )
 
 
-def _verdict(counts, evidence, truncated, completed_at, base):
-    """First match wins. evidence lists (class, level) of non-generic warning or failure annotations."""
+def _verdict(counts, evidence, truncated, completed_at, base, peers):
+    """First match wins. evidence lists (class, level) of non-generic warning or failure annotations.
+
+    peers is None unless the check was compared with other pull requests.
+    """
     equivalent = base.level in EQUIVALENT_MATCHES
     failed_on_base = base.conclusion in FAILING_CONCLUSIONS
     if counts["added"]:
@@ -314,6 +326,9 @@ def _verdict(counts, evidence, truncated, completed_at, base):
         if completed_at and base.completed_at and base.completed_at > completed_at:
             return "stale_pr_run"
         return "only_on_pr"
+    # A single failing peer can fail for a reason of its own.
+    if peers and len(peers["failing"]) > max(1, len(peers["passing"])):
+        return "fails_on_peer_prs"
     if failed_on_base:
         return "workflow_fails_on_base"
     return "no_baseline"
@@ -408,16 +423,9 @@ def _match_run(name, results, sha):
 def _results(runs):
     """Map each name to its results. Only a success or a failure is evidence."""
     results = {}
-    for run in runs:
-        name, conclusion = run.get("name"), run.get("conclusion")
-        if (
-            run.get("status") == "completed"
-            and isinstance(name, str)
-            and isinstance(conclusion, str)
-            and (conclusion == "success" or conclusion in FAILING_CONCLUSIONS)
-        ):
-            result = Result(conclusion, _time(run.get("completed_at")))
-            results.setdefault(name, []).append(result)
+    for run in _completed(runs, FAILING_CONCLUSIONS | {"success"}):
+        result = Result(run["conclusion"], _time(run.get("completed_at")))
+        results.setdefault(run["name"], []).append(result)
     return results
 
 
@@ -462,6 +470,65 @@ def _base_lookup(fetch, repo, base_ref, run_names, contexts, warnings):
                     result = _pick(results[context])
                     status_found[context] = BaseMatch("exact", *result, sha)
     return (shas[0] if shas else None), run_found, status_found
+
+
+def _login(pull):
+    user = pull.get("user")
+    return user.get("login") if isinstance(user, dict) else None
+
+
+def _peer_prs(fetch, repo, pr, limit, warnings):
+    """Return (number, head sha) of the latest pull requests by other authors.
+
+    A pull request with the same head commit has the same check runs, so it is skipped.
+    """
+    params = {"state": "all", "sort": "created", "direction": "desc"}
+    pulls = _iter_pages(
+        fetch, f"repos/{repo}/pulls", params, None, PEER_PAGES, warnings
+    )
+    peers = (
+        (pull["number"], pull["head"]["sha"])
+        for pull in pulls
+        if _login(pull) not in (None, _login(pr))
+        and type(pull.get("number")) is int
+        and isinstance(pull.get("head"), dict)
+        and isinstance(pull["head"].get("sha"), str)
+        and _SHA.fullmatch(pull["head"]["sha"])
+        and pull["head"]["sha"] != pr["head"]["sha"]
+    )
+    return list(islice(peers, limit))
+
+
+def _peer_results(fetch, repo, pr, limit, runs, read, warnings):
+    """Compare failing checks with the latest pull requests by other authors.
+
+    Map each name to the numbers of the pull requests on which it failed and passed.
+    This is extra evidence, so a GitHub error only adds a warning.
+    """
+    if not limit or not runs:
+        return {}
+    failed_at = {run["name"]: _time(run.get("completed_at")) for run in runs}
+    peers = {name: {"failing": [], "passing": []} for name in failed_at}
+    try:
+        for number, sha in _peer_prs(fetch, repo, pr, limit, warnings):
+            results = _results(read(fetch, repo, sha, warnings))
+            for name, completed_at in failed_at.items():
+                comparable = [
+                    result
+                    for result in results.get(name, ())
+                    if completed_at
+                    and result.completed_at
+                    and abs(result.completed_at - completed_at) <= PEER_MAX_AGE
+                ]
+                if comparable:
+                    passed = _pick(comparable).conclusion == "success"
+                    peers[name]["passing" if passed else "failing"].append(number)
+    except GitHubError as error:
+        warnings.append(
+            f"Could not compare with other pull requests: {sanitize(str(error), 400)}"
+        )
+        return {}
+    return peers
 
 
 def _workflow_matches_head(run, head):
@@ -603,11 +670,12 @@ def _workflow_attention(fetch, repo, number, pr, warnings):
     ]
 
 
-def triage_pr(repo, number, fetch, *, shared_fetch=None):
+def triage_pr(repo, number, fetch, *, peer_prs=0, shared_fetch=None):
     """Classify failing checks and report workflow startup or approval issues.
 
-    shared_fetch reads what pull requests of one repository have in common. Pass a
-    memoized one to triage several of them. It defaults to fetch.
+    Checks without an equivalent base result are compared with the latest peer_prs pull
+    requests by other authors. shared_fetch reads what pull requests of one repository
+    have in common. Pass a memoized one to triage several of them. It defaults to fetch.
     """
     shared_fetch = shared_fetch or fetch
     warnings = []
@@ -627,8 +695,10 @@ def triage_pr(repo, number, fetch, *, shared_fetch=None):
         )
     changed, unknown = _diff(fetch, repo, number, warnings)
     head_runs = _check_runs(fetch, repo, head, warnings)
-    failing_runs = _failing(head_runs)
-    failing_statuses = _failing(_statuses(fetch, repo, head, warnings))
+    failing_runs = _completed(head_runs, FAILING_CONCLUSIONS)
+    failing_statuses = _completed(
+        _statuses(fetch, repo, head, warnings), FAILING_CONCLUSIONS
+    )
     base_sha, run_base, status_base = _base_lookup(
         shared_fetch,
         repo,
@@ -638,10 +708,18 @@ def triage_pr(repo, number, fetch, *, shared_fetch=None):
         warnings,
     )
     failing = []
-    for kind, runs, matches in (
-        ("check_run", failing_runs, run_base),
-        ("status", failing_statuses, status_base),
+    for kind, runs, matches, read in (
+        ("check_run", failing_runs, run_base, _check_runs),
+        ("status", failing_statuses, status_base, _statuses),
     ):
+        unmatched = [
+            run
+            for run in runs
+            if matches.get(run["name"], BaseMatch()).level not in EQUIVALENT_MATCHES
+        ]
+        peer_results = _peer_results(
+            shared_fetch, repo, pr, peer_prs, unmatched, read, warnings
+        )
         for run in runs:
             annotations = []
             if type(run.get("id")) is int:
@@ -663,6 +741,7 @@ def triage_pr(repo, number, fetch, *, shared_fetch=None):
             truncated = _possibly_truncated(run, annotations)
             completed_at = _time(run.get("completed_at"))
             base = matches.get(run["name"], BaseMatch())
+            peers = peer_results.get(run["name"])
             failing.append(
                 {
                     "name": sanitize(run["name"]),
@@ -678,8 +757,9 @@ def triage_pr(repo, number, fetch, *, shared_fetch=None):
                     "possibly_truncated": truncated,
                     "examples": _examples(annotations, changed, unknown),
                     "verdict": _verdict(
-                        counts, evidence, truncated, completed_at, base
+                        counts, evidence, truncated, completed_at, base, peers
                     ),
+                    **({"peers": peers} if peers else {}),
                 }
             )
     failing.sort(key=lambda entry: (entry["kind"], entry["name"]))
@@ -697,23 +777,30 @@ def triage_pr(repo, number, fetch, *, shared_fetch=None):
         },
     }
     if warnings:
-        report["warnings"] = warnings
+        # Check runs and statuses repeat the search for peers and its warnings.
+        report["warnings"] = list(dict.fromkeys(warnings))
     return report
 
 
-def triage(references, fetch=None):
+def triage(references, fetch=None, *, peer_prs=0):
     """Parse references, then classify each pull request. Calls GitHub with GET only.
 
     A GitHub error on one pull request becomes an error entry for that pull request.
-    Pull requests of one repository share the responses for its base commits.
+    Pull requests of one repository share the responses for its base commits and peers.
     """
+    if type(peer_prs) is not int or not 0 <= peer_prs <= MAX_PEER_PRS:
+        raise ValueError(f"--peer-prs must be between 0 and {MAX_PEER_PRS}")
     parsed = [parse_pr_reference(reference) for reference in references]
     fetch = fetch or gh_fetch
     shared_fetch = _memoize(fetch)
     reports = []
     for repo, number in parsed:
         try:
-            reports.append(triage_pr(repo, number, fetch, shared_fetch=shared_fetch))
+            reports.append(
+                triage_pr(
+                    repo, number, fetch, peer_prs=peer_prs, shared_fetch=shared_fetch
+                )
+            )
         except GitHubError as error:
             reports.append(
                 {"pr": f"{repo}#{number}", "error": sanitize(str(error), 400)}
