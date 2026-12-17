@@ -524,8 +524,8 @@ class BaseLookupTests(unittest.TestCase):
 
     def test_matrix_variant(self):
         fake = FakeGitHub(
-            head_runs=[run("R-CMD-check / ubuntu-latest (oldrel-1)")],
-            base_runs=[run("R-CMD-check / ubuntu-latest")],
+            head_runs=[run("CI / ubuntu-latest (gcc)")],
+            base_runs=[run("CI / ubuntu-latest")],
         )
         item = self.one(fake)
         self.assertEqual(
@@ -550,6 +550,70 @@ class BaseLookupTests(unittest.TestCase):
         )
         item = self.one(fake)
         self.assertEqual((item["base_match"], item["verdict"]), ("exact", "only_on_pr"))
+
+    def test_another_or_unknown_r_version_is_not_equivalent(self):
+        check = "R-CMD-check / ubuntu-latest"
+        cases = (
+            # PR check, base check
+            (f"{check} (devel)", f"{check} (release)"),
+            (f"{check} (oldrel-1)", f"{check} (oldrel-2)"),
+            (f"{check} (release)", check),
+            (check, f"{check} (devel)"),
+            ("ubuntu-latest (devel)", "ubuntu-latest (release)"),
+            ("check (linux, r-devel)", "check (linux, r-release)"),
+            ("check (R-release, gcc)", "check (R-devel, gcc)"),
+        )
+        verdicts = {"failure": "workflow_fails_on_base", "success": "no_baseline"}
+        for name, base_name in cases:
+            for conclusion, verdict in verdicts.items():
+                with self.subTest(name=name, base=base_name, conclusion=conclusion):
+                    fake = FakeGitHub(
+                        head_runs=[run(name)], base_runs=[run(base_name, conclusion)]
+                    )
+                    item = self.one(fake)
+                    self.assertEqual(
+                        (item["base_match"], item["base_conclusion"], item["verdict"]),
+                        ("workflow", conclusion, verdict),
+                    )
+
+    def test_suffix_without_another_r_version_is_a_matrix_variant(self):
+        for name, base_name in (
+            ("check (ubuntu-latest, devel)", "check (windows-latest, devel)"),
+            ("build (release)", "build (debug)"),
+            ("test (3.13)", "test"),
+        ):
+            with self.subTest(name=name, base=base_name):
+                fake = FakeGitHub(
+                    head_runs=[run(name)], base_runs=[run(base_name, "success")]
+                )
+                item = self.one(fake)
+                self.assertEqual(
+                    (item["base_match"], item["verdict"]),
+                    ("matrix_variant", "only_on_pr"),
+                )
+
+    def test_workflow_fallback_comes_from_the_newest_commit(self):
+        name = "R-CMD-check / ubuntu-latest (release)"
+        unsuffixed = run("R-CMD-check / ubuntu-latest", "success", id_=5)
+        windows = run("R-CMD-check / windows-latest", id_=6)
+        exact = ("e" * 40, [run(name)], [])
+        for newest, older, conclusion in (
+            ([unsuffixed, windows], [], "failure"),
+            ([windows], [unsuffixed], "failure"),
+            ([unsuffixed], [windows], "success"),
+        ):
+            with self.subTest(newest=newest):
+                history = [(BASE_SHA, newest, []), (OLDER_SHA, older, [])]
+                item = self.one(FakeGitHub(head_runs=[run(name)], history=history))
+                self.assertEqual(
+                    (item["base_match"], item["base_commit"], item["base_conclusion"]),
+                    ("workflow", BASE_SHA, conclusion),
+                )
+                history.append(exact)
+                item = self.one(FakeGitHub(head_runs=[run(name)], history=history))
+                self.assertEqual(
+                    (item["base_match"], item["base_commit"]), ("exact", "e" * 40)
+                )
 
     def test_walks_back_to_older_commit(self):
         older = "c" * 40

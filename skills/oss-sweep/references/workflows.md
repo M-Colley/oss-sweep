@@ -150,8 +150,14 @@ Verdicts, first match wins:
 - `also_fails_on_base`: the same check, or the same check in another matrix variant, failed on a recent base commit.
 - `unchanged_lines_only`: every counted annotation is a warning, at least one is on a line the pull request did not add, and none is on an added line.
 - `only_on_pr`: the same check, or a matrix variant of it, reported success on a recent base commit.
-- `workflow_fails_on_base`: only a check of the same workflow matched, and it failed on a recent base commit.
+- `workflow_fails_on_base`: only a check of the same workflow matched, and it failed on the latest base commit with such a check.
 - `no_baseline`: none of the above applies. Read the log.
+
+`base_match` names the closest base result. Only `exact` and `matrix_variant` are equivalent to the pull request's check:
+
+- `exact`: the same check name.
+- `matrix_variant`: the same name with another suffix in parentheses.
+- `workflow`: another check of the same workflow, or the same check with another R version. The suffixes `devel`, `release` and `oldrel-N` state an R version. A name without a suffix can run any version, so it is never equivalent to a name that states one. easystats, for example, runs R-devel in a base job named `ubuntu-latest`.
 
 Limits:
 

@@ -33,6 +33,9 @@ VERDICTS = (
     "workflow_fails_on_base",
     "no_baseline",
 )
+# Only an equivalent base result shows that the same check fails or passes. Closest first.
+EQUIVALENT_MATCHES = ("exact", "matrix_variant")
+MATCH_LEVELS = (*EQUIVALENT_MATCHES, "workflow")
 CLASSES = ("added", "unchanged", "outside", "unknown", "generic", "notice")
 GENERIC_PATHS = frozenset({"", ".github"})
 
@@ -237,7 +240,7 @@ def _verdict(counts, evidence, truncated, match, conclusion, failing):
     """First match wins. evidence lists (class, level) of non-generic warning or failure annotations."""
     if counts["added"]:
         return "added_lines"
-    if match in ("exact", "matrix_variant") and failing:
+    if match in EQUIVALENT_MATCHES and failing:
         return "also_fails_on_base"
     if (
         evidence
@@ -249,9 +252,9 @@ def _verdict(counts, evidence, truncated, match, conclusion, failing):
         and any(cls == "unchanged" for cls, _ in evidence)
     ):
         return "unchanged_lines_only"
-    if match in ("exact", "matrix_variant") and conclusion == "success":
+    if match in EQUIVALENT_MATCHES and conclusion == "success":
         return "only_on_pr"
-    if match == "workflow" and failing:
+    if failing:
         return "workflow_fails_on_base"
     return "no_baseline"
 
@@ -278,6 +281,7 @@ def _examples(annotations, changed, unknown):
 
 
 _GROUP = re.compile(r" \([^()]*\)$")
+_R_VERSION = re.compile(r"(?:[Rr][- ])?(devel|release|oldrel(?:[-/]\d+)?)")
 
 
 def _stem(name):
@@ -288,8 +292,39 @@ def _workflow(name):
     return name.split(" / ", 1)[0] if " / " in name else None
 
 
+def _r_version(name):
+    """Return the R version in the trailing parentheses of a check name.
+
+    Return "" for a name without parentheses, and None if they state no R version.
+    """
+    group = _GROUP.search(name)
+    if not group:
+        return ""
+    for token in group[0].strip(" ()").split(","):
+        version = _R_VERSION.fullmatch(token.strip())
+        if version:
+            return version[1]
+    return None
+
+
+def _match_level(name, other):
+    """Return how closely a base check name matches a pull request check name, or None.
+
+    A result for another R version is not equivalent. A name without a suffix can run
+    any version: easystats runs R-devel in a base job named only "ubuntu-latest".
+    """
+    if other == name:
+        return "exact"
+    if _stem(other) == _stem(name):
+        versions = {_r_version(name), _r_version(other)}
+        same = len(versions) == 1 or None in versions
+        return "matrix_variant" if same else "workflow"
+    workflow = _workflow(name)
+    return "workflow" if workflow is not None and _workflow(other) == workflow else None
+
+
 def _pick(conclusions, failing):
-    """Failure wins when several base results share a stem."""
+    """Failure wins when several base results match at the same level."""
     for conclusion in conclusions:
         if conclusion in failing:
             return conclusion
@@ -297,25 +332,13 @@ def _pick(conclusions, failing):
 
 
 def _match_run(name, results):
-    """Return (match level, conclusion) among completed base results of one commit, or None."""
-    if name in results:
-        return "exact", _pick(results[name], FAILING_CONCLUSIONS)
-    stem = _stem(name)
-    variants = [
-        c for other, found in results.items() if _stem(other) == stem for c in found
-    ]
-    if variants:
-        return "matrix_variant", _pick(variants, FAILING_CONCLUSIONS)
-    workflow = _workflow(name)
-    if workflow is not None:
-        related = [
-            c
-            for other, found in results.items()
-            if _workflow(other) == workflow
-            for c in found
-        ]
-        if related:
-            return "workflow", _pick(related, FAILING_CONCLUSIONS)
+    """Return (match level, conclusion) for the closest base results of one commit, or None."""
+    matches = {}
+    for other, found in results.items():
+        matches.setdefault(_match_level(name, other), []).extend(found)
+    for level in MATCH_LEVELS:
+        if level in matches:
+            return level, _pick(matches[level], FAILING_CONCLUSIONS)
     return None
 
 
@@ -360,7 +383,7 @@ def _base_lookup(fetch, repo, base_ref, run_names, contexts, warnings):
         todo_runs = [
             n
             for n in run_names
-            if run_found.get(n, (None,))[0] not in ("exact", "matrix_variant")
+            if run_found.get(n, (None,))[0] not in EQUIVALENT_MATCHES
         ]
         todo_status = [c for c in contexts if c not in status_found]
         if not todo_runs and not todo_status:
