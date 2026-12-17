@@ -527,6 +527,64 @@ class GitHubPullRequestsTests(unittest.TestCase):
         self.assertNotIn("secret", str(error.exception))
 
     @patch("oss_sweep.alerts.subprocess.run")
+    def test_partial_inventory_checks_other_pages_without_resolving_unseen_alerts(self, run):
+        def response(payload, returncode=0):
+            return subprocess.CompletedProcess([], returncode, json.dumps(payload).encode())
+
+        account = response({"data": {"viewer": {"login": "example"}}})
+        first_page = {
+            "data": {
+                "viewer": page(pr(1, mergeable="CONFLICTING"), None, next_page="next"),
+            },
+            "errors": [
+                {"type": "INTERNAL", "path": ["viewer", "pullRequests", "nodes", 1]},
+            ],
+        }
+        run.side_effect = [
+            account,
+            response(first_page, returncode=1),
+            account,
+            response({"data": {"viewer": page(pr(3, mergeable="CONFLICTING"))}}),
+        ]
+
+        with TemporaryDirectory() as folder:
+            state = Path(folder)
+            store = AlertStore(state)
+            unseen_key = "github:example:owner/repo#2:conflict"
+            store.record(unseen_key, "Merge conflict on an unreadable pull request")
+            first = monitor_pull_requests(state, max_pages=1)
+            second = monitor_pull_requests(state, max_pages=1)
+
+            self.assertEqual(first["checked"], 1)
+            self.assertEqual(first["status"], "partial")
+            self.assertEqual(second["checked"], 1)
+            self.assertEqual(second["cycle_checked"], 2)
+            self.assertEqual(second["status"], "partial")
+            self.assertFalse(second["complete"])
+            self.assertIn("after=next", run.call_args.args[0])
+            self.assertEqual(
+                {alert["key"] for alert in store.list(active_only=True)},
+                {
+                    "github:example:owner/repo#1:conflict",
+                    unseen_key,
+                    "github:example:owner/repo#3:conflict",
+                },
+            )
+
+    @patch("oss_sweep.alerts.subprocess.run")
+    def test_partial_inventory_still_rejects_other_graphql_errors(self, run):
+        payload = {
+            "data": {"viewer": page(pr(), None, next_page="next")},
+            "errors": [
+                {"type": "INTERNAL", "path": ["viewer", "pullRequests", "nodes", 1]},
+                {"type": "RATE_LIMITED"},
+            ],
+        }
+        run.return_value = subprocess.CompletedProcess([], 1, json.dumps(payload).encode())
+        with self.assertRaises(GitHubError):
+            GitHubPullRequests().inventory(None, "2026-01-01T00:00:00Z")
+
+    @patch("oss_sweep.alerts.subprocess.run")
     def test_gateway_timeout_reduces_page_without_skipping_or_retrying_quota(self, run):
         run.side_effect = [
             subprocess.CompletedProcess([], 1, b"", b"gh: HTTP 502"),
