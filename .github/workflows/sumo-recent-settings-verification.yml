@@ -1,0 +1,56 @@
+name: SUMO Recent settings verification
+
+on:
+  push:
+    branches: [codex/verify-external-sumo-20770]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: baseline
+            revision: 7a0ae24c7f632738db1ef0fb23e9a1d68012ed08
+          - kind: candidate
+            revision: 32e648e7a8cde9defc916a6a8a7dd5f631ee4a66
+    env:
+      CC: cl
+      CXX: cl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: M-Colley/sumo
+          ref: 6707f2e87264dce679030b1c9cbdfeb2e4aa69b6
+          fetch-depth: 6
+          path: sumo-fixtures
+          persist-credentials: false
+      - uses: ./sumo-fixtures/.github/actions/fetch-sumo-libraries
+      - uses: compnerd/gha-setup-vsdevenv@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Build exact SUMO revision
+        shell: pwsh
+        env:
+          SOURCE_REVISION: ${{ matrix.revision }}
+        run: |
+          git -C sumo-fixtures worktree add --detach ../source $env:SOURCE_REVISION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C source rev-parse HEAD
+          cmake -S source -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_JUPEDSIM=OFF -DENABLE_OSG=OFF -DENABLE_JAVA_BINDINGS=OFF -DCCACHE_SUPPORT=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build --target sumo-gui --parallel 4
+      - name: Exercise recent view settings
+        shell: pwsh
+        env:
+          PROOF_KIND: ${{ matrix.kind }}
+        run: |
+          python sumo-fixtures/.github/proofs/recent-view-settings.py $env:PROOF_KIND source/bin/sumo-gui.exe source/tests/sumo/net.net.xml
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python sumo-fixtures/.github/proofs/recent-view-settings-full.py $env:PROOF_KIND source/bin/sumo-gui.exe source/tests/sumo/net.net.xml --fixtures sumo-fixtures/tests/sumo/gui/settings/recent_files
