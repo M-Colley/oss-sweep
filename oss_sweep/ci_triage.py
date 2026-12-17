@@ -6,7 +6,9 @@ import re
 import subprocess
 import sys
 import unicodedata
+from datetime import datetime
 from functools import cache
+from typing import NamedTuple
 from urllib.parse import urlencode
 
 from .github import GitHubError, validate_repo
@@ -20,8 +22,8 @@ WORKFLOW_PAGES = 3
 ANNOTATION_PAGES = 10
 PER_PAGE = 100
 TRUNCATION_LEVEL_LIMIT = 10
-FAILING_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
-FAILING_STATES = frozenset({"failure", "error"})
+# Commit statuses report error. Check runs report the other conclusions.
+FAILING_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "error"})
 WORKFLOW_ATTENTION = ("startup_failure", "action_required")
 PR_WORKFLOW_EVENTS = ("pull_request", "pull_request_target")
 BASE_COMMITS = 5
@@ -29,6 +31,7 @@ VERDICTS = (
     "added_lines",
     "also_fails_on_base",
     "unchanged_lines_only",
+    "stale_pr_run",
     "only_on_pr",
     "workflow_fails_on_base",
     "no_baseline",
@@ -47,6 +50,22 @@ _SHA = re.compile(r"[0-9a-fA-F]{40}")
 _REPO = r"([A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100})"
 _SHORT = re.compile(_REPO + r"#([0-9]{1,10})")
 _URL = re.compile(r"https://github\.com/" + _REPO + r"/pull/([0-9]{1,10})/?")
+
+
+class Result(NamedTuple):
+    """A successful or failed check result of one commit."""
+
+    conclusion: str
+    completed_at: datetime | None
+
+
+class BaseMatch(NamedTuple):
+    """The closest base result for a failing check. The defaults mean that none matched."""
+
+    level: str | None = None
+    conclusion: str | None = None
+    completed_at: datetime | None = None
+    commit: str | None = None
 
 
 def sanitize(value, limit=MAX_MESSAGE):
@@ -174,6 +193,41 @@ def _pages(fetch, path, params, key, max_pages, warnings):
     return items
 
 
+def _check_runs(fetch, repo, sha, warnings):
+    path = f"repos/{repo}/commits/{sha}/check-runs"
+    return _pages(
+        fetch, path, {"filter": "latest"}, "check_runs", CHECK_PAGES, warnings
+    )
+
+
+def _statuses(fetch, repo, sha, warnings):
+    """Read commit statuses in the shape of check runs, so that one code path serves both."""
+    path = f"repos/{repo}/commits/{sha}/status"
+    return [
+        {
+            "name": item.get("context"),
+            "status": "queued" if item.get("state") == "pending" else "completed",
+            "conclusion": item.get("state"),
+            "html_url": item.get("target_url"),
+            "completed_at": item.get("updated_at"),
+        }
+        for item in _pages(fetch, path, {}, "statuses", CHECK_PAGES, warnings)
+    ]
+
+
+def _time(value):
+    """Parse a GitHub timestamp. Return None if it is malformed or has no time zone."""
+    try:
+        parsed = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else None
+
+
+def _format_time(value):
+    return value.isoformat().replace("+00:00", "Z") if value else None
+
+
 def _diff(fetch, repo, number, warnings):
     changed, unknown = {}, set()
     for entry in _pages(
@@ -190,13 +244,15 @@ def _diff(fetch, repo, number, warnings):
     return changed, unknown
 
 
-def _is_failing_run(run):
-    conclusion = run.get("conclusion")
-    return (
-        run.get("status") == "completed"
-        and isinstance(conclusion, str)
-        and conclusion in FAILING_CONCLUSIONS
-    )
+def _failing(runs):
+    return [
+        run
+        for run in runs
+        if run.get("status") == "completed"
+        and isinstance(run.get("name"), str)
+        and isinstance(run.get("conclusion"), str)
+        and run["conclusion"] in FAILING_CONCLUSIONS
+    ]
 
 
 def classify_annotation(annotation, changed, unknown):
@@ -236,11 +292,13 @@ def _possibly_truncated(run, annotations):
     )
 
 
-def _verdict(counts, evidence, truncated, match, conclusion, failing):
+def _verdict(counts, evidence, truncated, completed_at, base):
     """First match wins. evidence lists (class, level) of non-generic warning or failure annotations."""
+    equivalent = base.level in EQUIVALENT_MATCHES
+    failed_on_base = base.conclusion in FAILING_CONCLUSIONS
     if counts["added"]:
         return "added_lines"
-    if match in EQUIVALENT_MATCHES and failing:
+    if equivalent and failed_on_base:
         return "also_fails_on_base"
     if (
         evidence
@@ -252,9 +310,11 @@ def _verdict(counts, evidence, truncated, match, conclusion, failing):
         and any(cls == "unchanged" for cls, _ in evidence)
     ):
         return "unchanged_lines_only"
-    if match in EQUIVALENT_MATCHES and conclusion == "success":
+    if equivalent and base.conclusion == "success":
+        if completed_at and base.completed_at and base.completed_at > completed_at:
+            return "stale_pr_run"
         return "only_on_pr"
-    if failing:
+    if failed_on_base:
         return "workflow_fails_on_base"
     return "no_baseline"
 
@@ -323,48 +383,49 @@ def _match_level(name, other):
     return "workflow" if workflow is not None and _workflow(other) == workflow else None
 
 
-def _pick(conclusions, failing):
-    """Failure wins when several base results match at the same level."""
-    for conclusion in conclusions:
-        if conclusion in failing:
-            return conclusion
-    return conclusions[0]
+def _pick(results):
+    """Return the latest failure, or the latest success if no result failed."""
+    failed = [result for result in results if result.conclusion != "success"]
+    return max(
+        failed or results,
+        key=lambda result: (
+            result.completed_at.timestamp() if result.completed_at else 0
+        ),
+    )
 
 
-def _match_run(name, results):
-    """Return (match level, conclusion) for the closest base results of one commit, or None."""
+def _match_run(name, results, sha):
+    """Return the closest match among the base results of one commit, or None."""
     matches = {}
     for other, found in results.items():
         matches.setdefault(_match_level(name, other), []).extend(found)
     for level in MATCH_LEVELS:
         if level in matches:
-            return level, _pick(matches[level], FAILING_CONCLUSIONS)
+            return BaseMatch(level, *_pick(matches[level]), sha)
     return None
 
 
-def _completed(items, name_key, value_key, values=None):
+def _results(runs):
+    """Map each name to its results. Only a success or a failure is evidence."""
     results = {}
-    for item in items:
-        name, value = item.get(name_key), item.get(value_key)
-        if not isinstance(name, str) or not isinstance(value, str):
-            continue
-        if values is None:
-            done = item.get("status") == "completed" and (
-                value == "success" or value in FAILING_CONCLUSIONS
-            )
-        else:
-            done = value in values
-        if done:
-            results.setdefault(name, []).append(value)
+    for run in runs:
+        name, conclusion = run.get("name"), run.get("conclusion")
+        if (
+            run.get("status") == "completed"
+            and isinstance(name, str)
+            and isinstance(conclusion, str)
+            and (conclusion == "success" or conclusion in FAILING_CONCLUSIONS)
+        ):
+            result = Result(conclusion, _time(run.get("completed_at")))
+            results.setdefault(name, []).append(result)
     return results
 
 
 def _base_lookup(fetch, repo, base_ref, run_names, contexts, warnings):
-    """Walk the latest base commits. Return (tip sha, run results, status results).
+    """Walk the latest base commits. Return (tip sha, run matches, status matches).
 
-    Each result maps a name to (match, conclusion, commit sha). An exact or matrix
-    variant match ends the walk for that check. A workflow match is a fallback
-    while older commits are read.
+    Both map a name to its BaseMatch. An equivalent match ends the walk for that check.
+    A workflow match is a fallback while older commits are read.
     """
     commits = fetch(
         f"repos/{repo}/commits", {"sha": base_ref, "per_page": BASE_COMMITS}
@@ -383,44 +444,23 @@ def _base_lookup(fetch, repo, base_ref, run_names, contexts, warnings):
         todo_runs = [
             n
             for n in run_names
-            if run_found.get(n, (None,))[0] not in EQUIVALENT_MATCHES
+            if run_found.get(n, BaseMatch()).level not in EQUIVALENT_MATCHES
         ]
         todo_status = [c for c in contexts if c not in status_found]
         if not todo_runs and not todo_status:
             break
         if todo_runs:
-            runs = _pages(
-                fetch,
-                f"repos/{repo}/commits/{sha}/check-runs",
-                {"filter": "latest"},
-                "check_runs",
-                CHECK_PAGES,
-                warnings,
-            )
-            results = _completed(runs, "name", "conclusion")
+            results = _results(_check_runs(fetch, repo, sha, warnings))
             for name in todo_runs:
-                found = _match_run(name, results)
-                if found and (name not in run_found or found[0] != "workflow"):
-                    run_found[name] = (found[0], found[1], sha)
+                found = _match_run(name, results, sha)
+                if found and (name not in run_found or found.level != "workflow"):
+                    run_found[name] = found
         if todo_status:
-            statuses = _pages(
-                fetch,
-                f"repos/{repo}/commits/{sha}/status",
-                {},
-                "statuses",
-                CHECK_PAGES,
-                warnings,
-            )
-            results = _completed(
-                statuses, "context", "state", ("success", "failure", "error")
-            )
+            results = _results(_statuses(fetch, repo, sha, warnings))
             for context in todo_status:
                 if context in results:
-                    status_found[context] = (
-                        "exact",
-                        _pick(results[context], FAILING_STATES),
-                        sha,
-                    )
+                    result = _pick(results[context])
+                    status_found[context] = BaseMatch("exact", *result, sha)
     return (shas[0] if shas else None), run_found, status_found
 
 
@@ -586,105 +626,62 @@ def triage_pr(repo, number, fetch, *, shared_fetch=None):
             f"GitHub returned an unexpected pull request for {repo}#{number}."
         )
     changed, unknown = _diff(fetch, repo, number, warnings)
-    head_path = f"repos/{repo}/commits/{head}"
-    head_runs = _pages(
-        fetch,
-        head_path + "/check-runs",
-        {"filter": "latest"},
-        "check_runs",
-        CHECK_PAGES,
-        warnings,
-    )
-    head_statuses = _pages(
-        fetch, head_path + "/status", {}, "statuses", CHECK_PAGES, warnings
-    )
-    failing_runs = [
-        run
-        for run in head_runs
-        if _is_failing_run(run) and isinstance(run.get("name"), str)
-    ]
-    failing_statuses = [
-        item
-        for item in head_statuses
-        if isinstance(item.get("state"), str)
-        and item["state"] in FAILING_STATES
-        and isinstance(item.get("context"), str)
-    ]
+    head_runs = _check_runs(fetch, repo, head, warnings)
+    failing_runs = _failing(head_runs)
+    failing_statuses = _failing(_statuses(fetch, repo, head, warnings))
     base_sha, run_base, status_base = _base_lookup(
         shared_fetch,
         repo,
         base_ref,
         [run["name"] for run in failing_runs],
-        [item["context"] for item in failing_statuses],
+        [run["name"] for run in failing_statuses],
         warnings,
     )
     failing = []
-    for run in failing_runs:
-        annotations = []
-        if type(run.get("id")) is int:
-            annotations = _pages(
-                fetch,
-                f"repos/{repo}/check-runs/{run['id']}/annotations",
-                {},
-                None,
-                ANNOTATION_PAGES,
-                warnings,
+    for kind, runs, matches in (
+        ("check_run", failing_runs, run_base),
+        ("status", failing_statuses, status_base),
+    ):
+        for run in runs:
+            annotations = []
+            if type(run.get("id")) is int:
+                annotations = _pages(
+                    fetch,
+                    f"repos/{repo}/check-runs/{run['id']}/annotations",
+                    {},
+                    None,
+                    ANNOTATION_PAGES,
+                    warnings,
+                )
+            counts = dict.fromkeys(CLASSES, 0)
+            evidence = []
+            for item in annotations:
+                annotation_class = classify_annotation(item, changed, unknown)
+                counts[annotation_class] += 1
+                if annotation_class not in ("notice", "generic"):
+                    evidence.append((annotation_class, item.get("annotation_level")))
+            truncated = _possibly_truncated(run, annotations)
+            completed_at = _time(run.get("completed_at"))
+            base = matches.get(run["name"], BaseMatch())
+            failing.append(
+                {
+                    "name": sanitize(run["name"]),
+                    "kind": kind,
+                    "conclusion": run["conclusion"],
+                    "url": sanitize(run.get("html_url"), 500),
+                    "completed_at": _format_time(completed_at),
+                    "base_match": base.level,
+                    "base_conclusion": base.conclusion,
+                    "base_commit": base.commit,
+                    "base_completed_at": _format_time(base.completed_at),
+                    "annotations": counts,
+                    "possibly_truncated": truncated,
+                    "examples": _examples(annotations, changed, unknown),
+                    "verdict": _verdict(
+                        counts, evidence, truncated, completed_at, base
+                    ),
+                }
             )
-        counts = {name: 0 for name in CLASSES}
-        evidence = []
-        for item in annotations:
-            kind = classify_annotation(item, changed, unknown)
-            counts[kind] += 1
-            if kind not in ("notice", "generic"):
-                evidence.append((kind, item.get("annotation_level")))
-        truncated = _possibly_truncated(run, annotations)
-        match, conclusion, commit = run_base.get(run["name"], (None, None, None))
-        failing.append(
-            {
-                "name": sanitize(run["name"]),
-                "kind": "check_run",
-                "conclusion": run["conclusion"],
-                "url": sanitize(run.get("html_url"), 500),
-                "base_match": match,
-                "base_conclusion": conclusion,
-                "base_commit": commit,
-                "annotations": counts,
-                "possibly_truncated": truncated,
-                "examples": _examples(annotations, changed, unknown),
-                "verdict": _verdict(
-                    counts,
-                    evidence,
-                    truncated,
-                    match,
-                    conclusion,
-                    conclusion in FAILING_CONCLUSIONS,
-                ),
-            }
-        )
-    for item in failing_statuses:
-        match, conclusion, commit = status_base.get(item["context"], (None, None, None))
-        failing.append(
-            {
-                "name": sanitize(item["context"]),
-                "kind": "status",
-                "conclusion": item["state"],
-                "url": sanitize(item.get("target_url"), 500),
-                "base_match": match,
-                "base_conclusion": conclusion,
-                "base_commit": commit,
-                "annotations": {name: 0 for name in CLASSES},
-                "possibly_truncated": False,
-                "examples": [],
-                "verdict": _verdict(
-                    {name: 0 for name in CLASSES},
-                    [],
-                    False,
-                    match,
-                    conclusion,
-                    conclusion in FAILING_STATES,
-                ),
-            }
-        )
     failing.sort(key=lambda entry: (entry["kind"], entry["name"]))
     report = {
         "pr": sanitize(pr.get("html_url"), 500)

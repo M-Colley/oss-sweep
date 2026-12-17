@@ -329,6 +329,7 @@ def _pr_feedback(data):
 _CI_LEGEND = ("Verdicts: added_lines = warning or failure annotation on a line the PR added; "
               "also_fails_on_base = also fails on the base branch; compare details before dismissing; "
               "unchanged_lines_only = only warnings on lines the PR did not add; "
+              "stale_pr_run = passes on the base branch in a run that finished after this failure; update the branch or rerun first; "
               "only_on_pr = passes on the base branch; "
               "workflow_fails_on_base = a check of the same workflow fails on the base branch; compare details before dismissing; "
               "no_baseline = no basis for comparison.")
@@ -347,6 +348,8 @@ def _ci_triage_lines(data):
             counts = item.get("annotations", {})
             note = " possibly truncated" if item.get("possibly_truncated") else ""
             matched = f" ({_text(item['base_match'])} @{_text(item.get('base_commit'))[:7]})" if item.get("base_match") else ""
+            if item.get("verdict") == "stale_pr_run":
+                matched += f" | failed {_text(item.get('completed_at'))}, base passed {_text(item.get('base_completed_at'))}"
             lines.append("  " + _text(item.get("verdict")) + " | " + _text(item.get("name")) + " | base: " + _text(item.get("base_conclusion")) + matched
                          + " | annotations: " + (", ".join(f"{key} {_text(counts[key])}" for key in ("added", "unchanged", "outside", "unknown", "generic", "notice")
                                                        if counts.get(key)) or "none") + note)

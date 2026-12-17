@@ -19,7 +19,14 @@ PR_CREATED = "2026-12-01T12:00:00Z"
 PATCH = "@@ -1,3 +1,4 @@\n ctx\n+new\n ctx\n-old\n@@ -20,2 +21,3 @@\n a\n+b\n+c\n\\ No newline at end of file"
 
 
-def run(name, conclusion="failure", id_=1, status="completed", slug="github-actions"):
+def run(
+    name,
+    conclusion="failure",
+    id_=1,
+    status="completed",
+    slug="github-actions",
+    at=None,
+):
     return {
         "id": id_,
         "name": name,
@@ -27,6 +34,7 @@ def run(name, conclusion="failure", id_=1, status="completed", slug="github-acti
         "conclusion": conclusion,
         "html_url": f"https://example.test/{id_}",
         "app": {"slug": slug},
+        "completed_at": at,
     }
 
 
@@ -696,6 +704,101 @@ class BaseLookupTests(unittest.TestCase):
         )
 
 
+class StaleRunTests(unittest.TestCase):
+    BEFORE, FAILED, AFTER = (f"2026-12-{day}T12:00:00Z" for day in ("08", "09", "16"))
+
+    def verdict(self, *base_runs, name="pkgdown", failed=FAILED, **github):
+        fake = FakeGitHub(
+            head_runs=[run(name, at=failed)], base_runs=base_runs, **github
+        )
+        return report(fake)["failing"][0]["verdict"]
+
+    def test_later_base_success_marks_the_failure_as_stale(self):
+        for passed, verdict in (
+            (self.AFTER, "stale_pr_run"),
+            (self.FAILED, "only_on_pr"),
+            (self.BEFORE, "only_on_pr"),
+            (None, "only_on_pr"),
+            ("2026-12-16", "only_on_pr"),
+        ):
+            with self.subTest(passed=passed):
+                base = run("pkgdown", "success", at=passed)
+                self.assertEqual(self.verdict(base), verdict)
+        base = run("pkgdown", "success", at=self.AFTER)
+        self.assertEqual(self.verdict(base, failed=None), "only_on_pr")
+
+    def test_times_are_reported(self):
+        fake = FakeGitHub(
+            head_runs=[run("pkgdown", at=self.FAILED)],
+            base_runs=[run("pkgdown", "success", at=self.AFTER)],
+        )
+        item = report(fake)["failing"][0]
+        self.assertEqual(
+            (item["completed_at"], item["base_completed_at"]), (self.FAILED, self.AFTER)
+        )
+        self.assertEqual(report(fake)["summary"]["stale_pr_run"], 1)
+
+    def test_latest_base_success_counts(self):
+        self.assertEqual(
+            self.verdict(
+                run("pkgdown", "success", id_=5, at=self.BEFORE),
+                run("pkgdown", "success", id_=6, at=self.AFTER),
+            ),
+            "stale_pr_run",
+        )
+
+    def test_evidence_about_the_failure_outranks_a_later_base_success(self):
+        base = run("pkgdown", "success", at=self.AFTER)
+        added = {1: [note("a.py", 2)]}
+        self.assertEqual(self.verdict(base, annotations=added), "added_lines")
+        unchanged = {1: [note("a.py", 3, level="warning")]}
+        self.assertEqual(
+            self.verdict(base, annotations=unchanged), "unchanged_lines_only"
+        )
+
+    def test_later_base_failure_is_not_stale(self):
+        base = run("pkgdown", at=self.AFTER)
+        self.assertEqual(self.verdict(base), "also_fails_on_base")
+
+    def test_latest_base_failure_is_reported(self):
+        fake = FakeGitHub(
+            head_runs=[run("pkgdown", at=self.FAILED)],
+            base_runs=[
+                run("pkgdown", id_=5, at=self.BEFORE),
+                run("pkgdown", "timed_out", id_=6, at=self.AFTER),
+                run("pkgdown", "success", id_=7, at=self.AFTER),
+            ],
+        )
+        item = report(fake)["failing"][0]
+        self.assertEqual(
+            (item["base_conclusion"], item["base_completed_at"]),
+            ("timed_out", self.AFTER),
+        )
+
+    def test_base_success_must_belong_to_the_same_check(self):
+        name = "R-CMD-check / ubuntu-latest (devel)"
+        for base_name, verdict in (
+            ("R-CMD-check / ubuntu-latest", "no_baseline"),
+            ("R-CMD-check / ubuntu-latest (release)", "no_baseline"),
+            ("R-CMD-check / windows-latest", "no_baseline"),
+        ):
+            with self.subTest(base=base_name):
+                base = run(base_name, "success", at=self.AFTER)
+                self.assertEqual(self.verdict(base, name=name), verdict)
+
+    def test_commit_statuses_use_their_update_time(self):
+        fake = FakeGitHub(
+            head_statuses=[
+                {"context": "ci", "state": "error", "updated_at": self.FAILED}
+            ],
+            base_statuses=[
+                {"context": "ci", "state": "success", "updated_at": self.AFTER}
+            ],
+        )
+        item = report(fake)["failing"][0]
+        self.assertEqual((item["kind"], item["verdict"]), ("status", "stale_pr_run"))
+
+
 class PaginationTests(unittest.TestCase):
     def test_stops_at_short_page(self):
         files = [{"filename": f"f{i}", "patch": "@@ -1 +1 @@\n+x"} for i in range(150)]
@@ -879,6 +982,8 @@ class CliTests(unittest.TestCase):
                 "verdict",
                 "base_match",
                 "base_commit",
+                "completed_at",
+                "base_completed_at",
             },
         )
         self.assertEqual(
@@ -901,6 +1006,21 @@ class CliTests(unittest.TestCase):
             self.assertEqual(main(["ci-triage", f"{REPO}#7"]), 0)
         self.assertIn("also_fails_on_base | test | base: failure", out.getvalue())
         self.assertIn("compare details before dismissing", out.getvalue())
+
+    def test_readable_output_shows_why_a_failure_is_stale(self):
+        failed, passed = "2026-12-09T12:00:00Z", "2026-12-16T12:00:00Z"
+        fake = FakeGitHub(
+            head_runs=[run("pkgdown", at=failed)],
+            base_runs=[run("pkgdown", "success", at=passed)],
+        )
+        out = io.StringIO()
+        with patch("oss_sweep.ci_triage.gh_fetch", fake), redirect_stdout(out):
+            self.assertEqual(main(["ci-triage", f"{REPO}#7"]), 0)
+        self.assertIn(
+            f"stale_pr_run | pkgdown | base: success (exact @{BASE_SHA[:7]})"
+            f" | failed {failed}, base passed {passed}",
+            out.getvalue(),
+        )
 
     def test_error_entry_exits_2_after_printing_others(self):
         good = FakeGitHub(head_runs=[run("t")])

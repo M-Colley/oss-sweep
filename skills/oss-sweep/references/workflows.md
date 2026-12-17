@@ -149,7 +149,8 @@ Verdicts, first match wins:
 - `added_lines`: a warning or failure annotation falls on a line the pull request added.
 - `also_fails_on_base`: the same check, or the same check in another matrix variant, failed on a recent base commit.
 - `unchanged_lines_only`: every counted annotation is a warning, at least one is on a line the pull request did not add, and none is on an added line.
-- `only_on_pr`: the same check, or a matrix variant of it, reported success on a recent base commit.
+- `stale_pr_run`: the same check, or a matrix variant of it, succeeded on a recent base commit after it had failed on the pull request. `completed_at` and `base_completed_at` give both times. Update the pull request branch before attributing the failure to the pull request. A rerun is enough only if the cause was outside the repository, such as a package server. GitHub Actions reruns the original merge commit, which lacks later fixes on the base branch. If such a rerun fails, the verdict becomes `only_on_pr`.
+- `only_on_pr`: the same check, or a matrix variant of it, reported success on a recent base commit, and no later success is known.
 - `workflow_fails_on_base`: only a check of the same workflow matched, and it failed on the latest base commit with such a check.
 - `no_baseline`: none of the above applies. Read the log.
 
