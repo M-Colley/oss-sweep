@@ -18,10 +18,17 @@ REPOSITORY_PAGE_SIZE = 100
 MAX_STARRED_PAGES = 20
 PULL_REQUEST_PAGE_SIZE = 50
 MAX_PULL_REQUEST_PAGES = 20
+MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
+_AGREEMENT_URL = re.compile(
+    r"https://github\.com/([A-Za-z0-9-]+/[A-Za-z0-9_.-]+)/issues/([1-9][0-9]{0,9})(?:#issuecomment-([1-9][0-9]{0,19}))?")
 
 
 class GitHubError(RuntimeError):
     pass
+
+
+class DesignAgreementError(ValueError):
+    """The linked issue or comment does not record a maintainer's design agreement."""
 
 
 class GitHubAccessError(GitHubError):
@@ -348,6 +355,15 @@ def validate_repo(repo: str) -> str:
     return repo
 
 
+def agreement_comment(url, repo: str, number: int) -> int | None:
+    """Return the comment ID of a link to an issue comment, or None for a link to the issue itself."""
+    match = _AGREEMENT_URL.fullmatch(url) if isinstance(url, str) else None
+    if not match or match[1].casefold() != repo.casefold() or int(match[2]) != number:
+        raise DesignAgreementError(
+            f"Link the design agreement to https://github.com/{repo}/issues/{number} or one of its comments")
+    return int(match[3]) if match[3] else None
+
+
 def validate_base_branch(branch: str) -> str:
     if (not isinstance(branch, str) or not 1 <= len(branch) <= 255
             or branch.startswith("-") or branch.endswith(".") or branch == "@"
@@ -645,6 +661,7 @@ class GitHubClient:
         name = metadata.get("full_name", repo)
         if not isinstance(name, str) or name.casefold() != repo.casefold():
             raise GitHubError("Repository metadata does not match the requested repository")
+        return metadata
 
     def issues(self, repo: str, *, state="open", labels=(), limit=50,
                start_page=1, start_offset=0, max_pages=MAX_ISSUE_PAGES,
@@ -759,6 +776,39 @@ class GitHubClient:
             raise GitHubError("Issue response does not match the requested number")
         return result
 
+    def viewer_login(self) -> str:
+        """Return the login of the account whose token authenticates requests."""
+        if not (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")):
+            raise GitHubError("Set GITHUB_TOKEN or GH_TOKEN for the publishing account")
+        login = self.get("/user").get("login")
+        if not isinstance(login, str) or not login:
+            raise GitHubError("GitHub returned no login for the token")
+        return login
+
+    def design_agreement(self, repo: str, number: int, url: str, publisher: str) -> dict:
+        """Confirm that a maintainer other than the publisher wrote the linked issue or comment."""
+        validate_repo(repo)
+        _integer(number, "Issue number", 1)
+        if not isinstance(publisher, str) or not publisher.strip():
+            raise ValueError("Name the GitHub account that will open the pull request")
+        comment = agreement_comment(url, repo, number)
+        path = f"/repos/{repo}/issues/{number}" if comment is None else f"/repos/{repo}/issues/comments/{comment}"
+        item = self.get(path)
+        if not isinstance(item.get("html_url"), str) or item["html_url"].casefold() != url.casefold():
+            raise DesignAgreementError("The design agreement must be the linked issue or one of its comments")
+        user = item.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if not isinstance(login, str) or not login or user.get("type") != "User":
+            raise DesignAgreementError("A person must record the design agreement")
+        association = item.get("author_association")
+        if association not in MAINTAINER_ASSOCIATIONS:
+            raise DesignAgreementError(
+                f"GitHub reports {login} as {association} on {repo}. "
+                "Only an owner, member or collaborator of the repository can agree on a design")
+        if login.casefold() == publisher.strip().casefold():
+            raise DesignAgreementError("The account that opens the pull request cannot agree on its own design")
+        return {"url": url, "author": login, "association": association}
+
     def open_linked_pull_request(self, repo: str, number: int) -> str | None:
         """Return an open closing PR or a verified same-repository work reference."""
         open_pr, _ = self.linked_work_pull_requests(repo, number)
@@ -801,7 +851,7 @@ class GitHubClient:
         return {number: list(matches.values()) for number, matches in references.items()}
 
     def issue_pull_request_links(self, repo: str, number: int) -> tuple[str | None, dict | None, list[dict]]:
-        """Return work claims, or visible same-repository references for manual review."""
+        """Return work claims or visible references for manual review."""
         owner, name = validate_repo(repo).split("/")
         _integer(number, "Issue number", 1, 2**31 - 1)
         issue_url = f"https://github.com/{repo}/issues/{number}"
@@ -996,9 +1046,11 @@ class GitHubClient:
     def _linked_timeline_pull_request(event, repo, issue_url, references):
         if event["__typename"] != "CrossReferencedEvent" or type(event["isCrossRepository"]) is not bool:
             raise ValueError
-        if event["isCrossRepository"]:
+        cross_repository = event["isCrossRepository"]
+        pr = event.get("source") if cross_repository else event["source"]
+        if cross_repository and (not isinstance(pr, dict) or pr.get("__typename") != "PullRequest"
+                                 or pr.get("state") not in ("OPEN", "MERGED")):
             return None
-        pr = event["source"]
         if pr["__typename"] == "Issue":
             return None
         if pr["__typename"] != "PullRequest" or pr["state"] not in ("OPEN", "CLOSED", "MERGED"):
@@ -1006,10 +1058,11 @@ class GitHubClient:
         state = pr["state"]
         try:
             url = _public_pull_request_url(pr)
-            if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
+            same_repository = pr["repository"]["nameWithOwner"].casefold() == repo.casefold()
+            if same_repository == cross_repository or not isinstance(pr["bodyHTML"], str):
                 raise ValueError
             claims_work = False
-            if state != "CLOSED":
+            if same_repository and state != "CLOSED":
                 work_link = _IssueWorkLink(
                     issue_url, allow_colon=state == "MERGED", allow_related_checklist=state == "OPEN"
                 )
@@ -1026,10 +1079,12 @@ class GitHubClient:
             linked = _timeline_pull_request_summary(pr, url)
             if claims_work:
                 return linked
+            if cross_repository:
+                linked["source"] = "cross_repository"
             references.setdefault(url.casefold(), linked)
             return None
         except (AssertionError, AttributeError, GitHubError, KeyError, TypeError, ValueError):
-            if state == "OPEN":
+            if state == "OPEN" and not cross_repository:
                 raise
             return None
 

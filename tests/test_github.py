@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
 from oss_sweep.github import (
+    DesignAgreementError,
     GitHubAccessError,
     GitHubClient,
     GitHubError,
@@ -32,6 +33,48 @@ class FakeResponse(io.BytesIO):
 
 
 class GitHubTests(unittest.TestCase):
+    def test_design_agreement_requires_another_maintainers_issue_or_comment(self):
+        url = "https://github.com/owner/project/issues/7#issuecomment-99"
+        issue = "https://github.com/owner/project/issues/7"
+
+        def item(**overrides):
+            return {"html_url": url, "user": {"login": "maintainer", "type": "User"},
+                    "author_association": "MEMBER", **overrides}
+
+        client = GitHubClient()
+        client.get = Mock(return_value=item())
+        self.assertEqual(client.design_agreement("owner/project", 7, url, "publisher"),
+                         {"url": url, "author": "maintainer", "association": "MEMBER"})
+        client.get.assert_called_once_with("/repos/owner/project/issues/comments/99")
+        client.get = Mock(return_value=item(html_url=issue, author_association="OWNER"))
+        self.assertEqual(client.design_agreement("owner/project", 7, issue, "publisher")["association"], "OWNER")
+        client.get.assert_called_once_with("/repos/owner/project/issues/7")
+        for overrides, publisher in (({"author_association": "CONTRIBUTOR"}, "publisher"),
+                                     ({"author_association": None}, "publisher"),
+                                     ({"user": {"login": "helper[bot]", "type": "Bot"}}, "publisher"),
+                                     ({"html_url": "https://github.com/owner/project/pull/7#issuecomment-99"}, "publisher"),
+                                     ({}, "Maintainer")):
+            with self.subTest(overrides=overrides, publisher=publisher):
+                client.get = Mock(return_value=item(**overrides))
+                with self.assertRaises(DesignAgreementError):
+                    client.design_agreement("owner/project", 7, url, publisher)
+        client.get = Mock()
+        for link in ("https://github.com/owner/project/issues/8#issuecomment-99",
+                     "https://github.com/owner/other/issues/7", "owner/project#7", None):
+            with self.subTest(link=link), self.assertRaises(DesignAgreementError):
+                client.design_agreement("owner/project", 7, link, "publisher")
+        client.get.assert_not_called()
+
+    def test_viewer_login_requires_a_token_before_any_request(self):
+        client = GitHubClient()
+        client.get = Mock(return_value={"login": "publisher"})
+        with patch.dict("os.environ", {}, clear=True), self.assertRaises(GitHubError):
+            client.viewer_login()
+        client.get.assert_not_called()
+        with patch.dict("os.environ", {"GH_TOKEN": "token"}, clear=True):
+            self.assertEqual(client.viewer_login(), "publisher")
+        client.get.assert_called_once_with("/user")
+
     def test_pull_request_count_includes_closed_and_draft_prs_on_the_utc_date(self):
         client = GitHubClient()
         client.get = Mock(return_value=repository("project"))
