@@ -810,7 +810,7 @@ class GitHubClient:
         return {number: list(matches.values()) for number, matches in references.items()}
 
     def issue_pull_request_links(self, repo: str, number: int) -> tuple[str | None, dict | None, list[dict]]:
-        """Return work claims, or visible same-repository references for manual review."""
+        """Return work claims or visible references for manual review."""
         owner, name = validate_repo(repo).split("/")
         _integer(number, "Issue number", 1, 2**31 - 1)
         issue_url = f"https://github.com/{repo}/issues/{number}"
@@ -933,9 +933,11 @@ class GitHubClient:
     def _linked_timeline_pull_request(event, repo, issue_url, references):
         if event["__typename"] != "CrossReferencedEvent" or type(event["isCrossRepository"]) is not bool:
             raise ValueError
-        if event["isCrossRepository"]:
+        cross_repository = event["isCrossRepository"]
+        pr = event.get("source") if cross_repository else event["source"]
+        if cross_repository and (not isinstance(pr, dict) or pr.get("__typename") != "PullRequest"
+                                 or pr.get("state") not in ("OPEN", "MERGED")):
             return None
-        pr = event["source"]
         if pr["__typename"] == "Issue":
             return None
         if pr["__typename"] != "PullRequest" or pr["state"] not in ("OPEN", "CLOSED", "MERGED"):
@@ -945,13 +947,16 @@ class GitHubClient:
         is_merged = pr["state"] == "MERGED"
         try:
             url = _public_pull_request_url(pr)
-            if pr["repository"]["nameWithOwner"].casefold() != repo.casefold() or not isinstance(pr["bodyHTML"], str):
+            same_repository = pr["repository"]["nameWithOwner"].casefold() == repo.casefold()
+            if same_repository == cross_repository or not isinstance(pr["bodyHTML"], str):
                 raise ValueError
-            work_link = _IssueWorkLink(issue_url, allow_colon=is_merged, allow_related_checklist=not is_merged)
-            work_link.feed(pr["bodyHTML"])
-            work_link.close()
-            issue_number = issue_url.rsplit("/", 1)[1]
-            claims_work = work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)
+            claims_work = False
+            if same_repository:
+                work_link = _IssueWorkLink(issue_url, allow_colon=is_merged, allow_related_checklist=not is_merged)
+                work_link.feed(pr["bodyHTML"])
+                work_link.close()
+                issue_number = issue_url.rsplit("/", 1)[1]
+                claims_work = work_link.found or work_link.title_claims_issue(pr.get("title"), issue_number)
             if not claims_work:
                 reference_link = _IssueReferenceLink(issue_url)
                 reference_link.feed(pr["bodyHTML"])
@@ -966,10 +971,12 @@ class GitHubClient:
                 linked.update(base_branch=base, merged_at=_issue_date(pr["mergedAt"], "pull request merge timestamp"))
             if claims_work:
                 return linked
+            if cross_repository:
+                linked["source"] = "cross_repository"
             references.setdefault(url.casefold(), linked)
             return None
         except (AssertionError, AttributeError, GitHubError, KeyError, TypeError, ValueError):
-            if not is_merged:
+            if not (cross_repository or is_merged):
                 raise
             return None
 

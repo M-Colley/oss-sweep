@@ -364,7 +364,6 @@ class GitHubIssuesTests(unittest.TestCase):
             cross_reference(f"<p><code>{link}</code></p>", 22),
             cross_reference(f"<p><del>{link}</del></p>", 23),
             cross_reference(body, 24, "CLOSED"),
-            cross_reference(body, 25, repository="other/project"),
             cross_reference(body.replace("/issues/7", "/issues/70"), 26),
             cross_reference("<p>Regression test for issue #7</p>", 27),
             cross_reference(f"<!-- {body} -->", 28),
@@ -379,6 +378,28 @@ class GitHubIssuesTests(unittest.TestCase):
                              [None, "more"])
         with patch.object(client, "_request_json", side_effect=[first, second]):
             self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7), (None, None))
+
+    def test_public_cross_repository_prs_are_advisory_when_they_link_to_the_issue(self):
+        client = GitHubClient()
+        link = f'<a href="https://github.com/{REPOSITORY}/issues/7">owner/example#7</a>'
+        body = f"<p>Fixes the configuration error in {link}.</p>"
+        opened = cross_reference(body, 19, repository="upstream/library")
+        merged = cross_reference(body, 20, "MERGED", repository="upstream/library", merged_at=STAMP)
+        private = cross_reference(body, 21, repository="private/library")
+        private["source"]["repository"]["isPrivate"] = True
+        malformed = cross_reference(body, 22, repository="upstream/library")
+        malformed["source"]["url"] += "?invalid"
+        wrong_issue = cross_reference(body.replace("/issues/7", "/issues/70"), 23, repository="upstream/library")
+        bare_number = cross_reference("<p>Fixes #7</p>", 24, repository="upstream/library")
+        quoted = cross_reference(f"<blockquote>{body}</blockquote>", 25, repository="upstream/library")
+        removed_link = cross_reference("<p>Updated description</p>", 26, repository="upstream/library")
+        nodes = [opened, merged, private, malformed, wrong_issue, bare_number, quoted, removed_link]
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(timeline=nodes)):
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                {"state": "OPEN", "url": "https://github.com/upstream/library/pull/19", "source": "cross_repository"},
+                {"state": "MERGED", "url": "https://github.com/upstream/library/pull/20",
+                 "base_branch": "develop", "merged_at": STAMP, "source": "cross_repository"},
+            ]))
 
     def test_confirmed_claims_take_precedence_over_visible_references(self):
         client = GitHubClient()
