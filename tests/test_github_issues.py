@@ -488,31 +488,34 @@ class GitHubIssuesTests(unittest.TestCase):
                 "base_branch": "develop", "merged_at": STAMP,
             }))
 
-    def test_visible_open_and_merged_references_are_deduplicated_across_pages(self):
+    def test_visible_pull_request_references_are_deduplicated_across_pages(self):
         client = GitHubClient()
         link = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
         body = f"<p>Regression test for issue {link}</p>"
         opened = cross_reference(body, 18)
         merged = cross_reference(body, 19, "MERGED", base_branch="dev", merged_at=STAMP)
+        closed = cross_reference(f"<p>Fixes {link}</p>", 24, "CLOSED")
         invalid_url = cross_reference(body, 20, "MERGED", merged_at=STAMP)
         invalid_url["source"]["url"] += "?invalid"
-        first = pull_request_link_response(timeline=[opened, merged], next_cursor="more")
+        first = pull_request_link_response(timeline=[opened, merged, closed], next_cursor="more")
         second = pull_request_link_response(timeline=[
             opened,
             invalid_url,
             cross_reference(f"<blockquote>{body}</blockquote>", 21),
             cross_reference(f"<p><code>{link}</code></p>", 22),
             cross_reference(f"<p><del>{link}</del></p>", 23),
-            cross_reference(body, 24, "CLOSED"),
+            closed,
             cross_reference(body.replace("/issues/7", "/issues/70"), 26),
             cross_reference("<p>Regression test for issue #7</p>", 27),
             cross_reference(f"<!-- {body} -->", 28),
+            cross_reference(f"<blockquote>{body}</blockquote>", 29, "CLOSED"),
         ])
         with patch.object(client, "_request_json", side_effect=[first, second]) as query:
             self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
                 {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/18"},
                 {"state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/19",
                  "base_branch": "dev", "merged_at": STAMP},
+                {"state": "CLOSED", "url": f"https://github.com/{REPOSITORY}/pull/24"},
             ]))
             self.assertEqual([call.kwargs["payload"]["variables"]["after"] for call in query.call_args_list],
                              [None, "more"])
