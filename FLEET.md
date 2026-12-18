@@ -109,7 +109,7 @@ The gate checks the task's source hashes against Git and binds the forms to the 
 
 ## 6. Reserve once on the coordinator
 
-Transfer the task, both Git commits, review and evidence to the coordinator. Verify the project's contribution policy, consent, current head and duplicate status. Set the daily limit to one initially. Record the actual permission reference. Replace `EXTERNAL_COUNT` with today's number of additional campaign PRs for this project outside the ledger, including drafts.
+Transfer the task, both Git commits, review and evidence to the coordinator. Verify the project's contribution policy, consent, current head and duplicate status. Set the daily limit to one initially. Record the actual permission reference. Replace `EXTERNAL_COUNT` with today's number of additional campaign PRs for this project outside the ledger, including drafts. A `pr-limit` count includes PRs opened from today's reservations. Subtract them, because the gate already counts each reservation.
 
 ```sh
 python -m oss_sweep gate enroll https://github.com/OWNER/REPO --limit 1 --consent "MAINTAINER_PERMISSION_REFERENCE"
