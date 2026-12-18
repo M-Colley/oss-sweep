@@ -617,6 +617,8 @@ def render(data: dict) -> str:
                         _text(item["pull_request"]) + " | " + _text(item["state"]).lower())
                 if item["state"] == "MERGED":
                     line += " into " + _text(item["base_branch"]) + " on " + _text(item["merged_at"][:10])
+                if item.get("source") == "comment":
+                    line += " (issue comment)"
                 if item.get("source") == "title":
                     line += " (title mention)"
                 elif item.get("source") == "cross_repository":
