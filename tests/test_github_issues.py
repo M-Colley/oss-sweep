@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 
-from oss_sweep.github import GitHubClient, GitHubError
+from oss_sweep.github import GitHubClient, GitHubError, GitHubRateLimitError
 
 
 REPOSITORY = "owner/example"
@@ -34,11 +34,12 @@ class FakeResponse(io.BytesIO):
     status = 200
 
 
-def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="", reporter=None, comments=()):
+def pull_request_link_response(closing=(), timeline=(), next_cursor=None, body="", reporter=None, comments=(), commits=()):
     return {"data": {"repository": {"isPrivate": False, "isArchived": False, "isDisabled": False,
                 "issue": {"url": f"https://github.com/{REPOSITORY}/issues/7", "bodyHTML": body,
                           "author": {"login": reporter} if reporter else None,
                           "comments": {"nodes": list(comments)},
+                          "commitReferences": {"nodes": list(commits)},
                           "closedByPullRequestsReferences": {"nodes": list(closing)},
                           "timelineItems": {"nodes": list(timeline), "pageInfo": {
                               "hasNextPage": next_cursor is not None, "endCursor": next_cursor}}}}}}
@@ -64,6 +65,14 @@ def cross_reference(body_html, number=19, state="OPEN", repository=REPOSITORY,
                        "url": f"https://github.com/{repository}/pull/{number}", "bodyHTML": body_html, "title": title,
                        "baseRefName": base_branch, "mergedAt": merged_at,
                        "repository": {"nameWithOwner": repository, "isPrivate": False}}}
+
+
+def commit_reference(*pulls, repository=REPOSITORY, direct=True):
+    source = {"nameWithOwner": repository, "isPrivate": False}
+    return {"__typename": "ReferencedEvent", "isDirectReference": direct,
+            "isCrossRepository": repository != REPOSITORY, "commitRepository": source,
+            "commit": {"oid": "a" * 40, "repository": source,
+                       "associatedPullRequests": {"nodes": list(pulls)}}}
 
 
 class GitHubIssuesTests(unittest.TestCase):
@@ -131,6 +140,74 @@ class GitHubIssuesTests(unittest.TestCase):
             self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["after"], "next-page")
 
+    def test_issue_commit_references_show_associated_prs_after_strict_scan(self):
+        client = GitHubClient()
+        merged = cross_reference("", 238, state="MERGED", merged_at=STAMP)["source"]
+        open_pr = cross_reference("", 239)["source"]
+        closed_pr = cross_reference("", 240, state="CLOSED")["source"]
+        foreign_pr = cross_reference("", 241, repository="other/project")["source"]
+        malformed_pr = {**open_pr, "url": "https://github.com/owner/example/pull/99"}
+        commits = [
+            commit_reference(merged, closed_pr, malformed_pr),
+            commit_reference(merged, open_pr, foreign_pr),
+            commit_reference(cross_reference("", 242)["source"], repository="someone/example"),
+            commit_reference(cross_reference("", 243)["source"], direct=False),
+            {"__typename": "ReferencedEvent", "isCrossRepository": False, "commit": None},
+        ]
+        first_page = pull_request_link_response(commits=commits, next_cursor="later")
+        empty_page = pull_request_link_response()
+        anchor = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
+        claim_page = pull_request_link_response(timeline=[cross_reference(f"<p>Fixes {anchor}.</p>")])
+        with patch.object(client, "_request_json", side_effect=[first_page, empty_page, first_page, claim_page]) as request:
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                {"state": "MERGED", "url": merged["url"], "source": "commit",
+                 "base_branch": "develop", "merged_at": STAMP},
+                {"state": "OPEN", "url": open_pr["url"], "source": "commit"},
+            ]))
+            first_query = request.call_args_list[0].kwargs["payload"]
+            self.assertIn("itemTypes: [REFERENCED_EVENT]", first_query["query"])
+            self.assertIn("associatedPullRequests", first_query["query"])
+            self.assertFalse(request.call_args.kwargs["payload"]["variables"]["readComments"])
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7),
+                             (f"https://github.com/{REPOSITORY}/pull/19", None, []))
+            self.assertEqual(request.call_count, 4)
+
+    def test_issue_commit_references_ignore_oversized_optional_connections(self):
+        client = GitHubClient()
+        pr = cross_reference("", 239)["source"]
+        oversized_timeline = pull_request_link_response(commits=[commit_reference(pr)] * 6)
+        oversized_pulls = pull_request_link_response(commits=[commit_reference(*([pr] * 4))])
+        with patch.object(client, "_request_json", side_effect=[oversized_timeline, oversized_pulls]):
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, []))
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, []))
+
+    def test_issue_commit_reference_errors_do_not_hide_other_evidence(self):
+        client = GitHubClient()
+        anchor = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
+        pr = cross_reference("", 239)["source"]
+        response = pull_request_link_response(commits=[commit_reference(pr)], timeline=[
+            cross_reference(f"<p>See {anchor}.</p>"),
+        ])
+        optional_error = {"path": ["repository", "issue", "commitReferences", "nodes", 0, "commit"]}
+        strict_error = {"path": ["repository", "issue", "timelineItems"]}
+        with patch.object(client, "_request_json", side_effect=[
+            {**response, "errors": [optional_error]},
+            {**response, "errors": [optional_error, strict_error]},
+        ]):
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/19"},
+            ]))
+            with self.assertRaises(GitHubError):
+                client.issue_pull_request_links(REPOSITORY, 7)
+
+        response["errors"] = [{**optional_error, "extensions": {"code": "RATE_LIMITED"}}]
+        client._opener = Mock()
+        client._opener.open.return_value = FakeResponse(json.dumps(response).encode())
+        with patch.dict("os.environ", {"GH_TOKEN": "test-token"}, clear=True):
+            with self.assertRaises(GitHubRateLimitError):
+                client.issue_pull_request_links(REPOSITORY, 7)
+        client._opener.open.assert_called_once()
+
     def test_checked_related_issue_template_marks_open_work(self):
         client = GitHubClient()
         anchor = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
@@ -160,15 +237,24 @@ class GitHubIssuesTests(unittest.TestCase):
             self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7),
                              (f"https://github.com/{REPOSITORY}/pull/19", None))
 
-    def test_reporters_plain_issue_description_link_is_advisory(self):
+    def test_open_and_merged_issue_description_links_are_advisory(self):
         client = GitHubClient()
-        body = f"<p>On {pull_reference(12)}, the original error still occurs with the feature disabled.</p>"
-        with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body, reporter="Writer")):
-            with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
-                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
-                    {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/12"},
-                ]))
-            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+        body = f"<p>Compare {pull_reference(12)} and {pull_reference(13)}.</p>"
+        merged = pull_response(13, "another-author", state="closed")
+        merged["base"] = {**merged["base"], "ref": "develop"}
+        merged.update(merged=True, merged_at=STAMP)
+        for reporter in ("Writer", None):
+            with self.subTest(reporter=reporter):
+                response = pull_request_link_response(body=body, reporter=reporter)
+                with patch.object(client, "_request_json", return_value=response):
+                    with patch.object(client, "get", side_effect=[pull_response(12, "another-author"), merged]) as get:
+                        self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                            {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/12"},
+                            {"state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/13",
+                             "base_branch": "develop", "merged_at": STAMP},
+                        ]))
+                    self.assertEqual([call.args[0] for call in get.call_args_list],
+                                     [f"/repos/{REPOSITORY}/pulls/12", f"/repos/{REPOSITORY}/pulls/13"])
 
     def test_matching_author_comment_claim_overrides_a_description_reference(self):
         client = GitHubClient()
@@ -226,7 +312,21 @@ class GitHubIssuesTests(unittest.TestCase):
             get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["commentLimit"], 10)
 
-    def test_issue_comments_ignore_context_hidden_links_and_other_authors(self):
+    def test_issue_comment_reports_a_merged_reference_for_manual_review(self):
+        client = GitHubClient()
+        comment = rendered_comment(f"<p>This looks like it has already been handled. {pull_reference(12)} changed the workflow.</p>")
+        pr = pull_response(12, "maintainer", state="closed")
+        pr.update(merged=True, merged_at=STAMP)
+        pr["base"]["ref"] = "main"
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(comments=[comment])):
+            with patch.object(client, "get", return_value=pr) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [{
+                    "url": f"https://github.com/{REPOSITORY}/pull/12",
+                    "state": "MERGED", "source": "comment", "base_branch": "main", "merged_at": STAMP,
+                }]))
+            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+
+    def test_issue_comments_do_not_turn_contextual_links_into_work_claims(self):
         client = GitHubClient()
         comments = [
             rendered_comment(f"<p>See {pull_reference(11)} for context.</p>"),
@@ -248,12 +348,52 @@ class GitHubIssuesTests(unittest.TestCase):
         ]) as request:
             with patch.object(client, "get", side_effect=[
                 pull_response(18, "contributor", state="closed"), pull_response(17, "another-author"),
+                pull_response(20, "contributor"), pull_response(19, "contributor"), pull_response(11, "contributor"),
             ]) as get:
-                self.assertIsNone(client.open_linked_pull_request(REPOSITORY, 7))
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                    {"url": f"https://github.com/{REPOSITORY}/pull/{number}", "state": "OPEN", "source": "comment"}
+                    for number in (20, 19, 17, 11)
+                ]))
             self.assertEqual([call.args[0] for call in get.call_args_list],
-                             [f"/repos/{REPOSITORY}/pulls/18", f"/repos/{REPOSITORY}/pulls/17"])
+                             [f"/repos/{REPOSITORY}/pulls/{number}" for number in (18, 17, 20, 19, 11)])
         self.assertEqual([call.kwargs["payload"]["variables"]["readComments"] for call in request.call_args_list],
                          [True, False])
+
+    def test_comment_advice_lookup_failure_preserves_screening_and_uses_the_budget(self):
+        client = GitHubClient()
+        comments = [rendered_comment(f"<p>See {pull_reference(number)} for comparison.</p>") for number in range(11, 18)]
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(comments=comments)):
+            response = [GitHubError("GitHub returned HTTP 404"), *(pull_response(n, "writer") for n in range(16, 12, -1))]
+            with patch.object(client, "get", side_effect=response) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                    {"url": f"https://github.com/{REPOSITORY}/pull/{number}", "state": "OPEN", "source": "comment"}
+                    for number in range(16, 12, -1)
+                ]))
+            self.assertEqual(get.call_count, 5)
+
+    def test_confirmed_timeline_claim_takes_precedence_over_comment_references(self):
+        client = GitHubClient()
+        comment = rendered_comment(f"<p>See {pull_reference(401)} for context.</p>")
+        issue_url = f"https://github.com/{REPOSITORY}/issues/7"
+        first_page = pull_request_link_response(comments=[comment], next_cursor="more")
+        second_page = pull_request_link_response(timeline=[cross_reference(f'<p>Fixes <a href="{issue_url}">#7</a></p>')])
+        with patch.object(client, "_request_json", side_effect=[first_page, second_page]) as request:
+            with patch.object(client, "get", side_effect=GitHubRateLimitError("REST limit reached")) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7),
+                                 (f"https://github.com/{REPOSITORY}/pull/19", None, []))
+        self.assertEqual(request.call_count, 2)
+        get.assert_not_called()
+
+    def test_newest_confirmed_comment_claim_takes_precedence_over_older_comments(self):
+        client = GitHubClient()
+        old = rendered_comment("".join(f"<p>PR is up: {pull_reference(n)}</p>" for n in range(30, 36)))
+        new = rendered_comment(f"<p>PR is up: {pull_reference(12)}</p>", "writer")
+        response = pull_request_link_response(comments=[old, new])
+        with patch.object(client, "_request_json", return_value=response):
+            with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
+                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7),
+                                 (f"https://github.com/{REPOSITORY}/pull/12", None, []))
+        get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
 
     def test_issue_comment_and_description_share_the_pr_lookup_limit(self):
         client = GitHubClient()
@@ -348,37 +488,61 @@ class GitHubIssuesTests(unittest.TestCase):
                 "base_branch": "develop", "merged_at": STAMP,
             }))
 
-    def test_visible_open_and_merged_references_are_deduplicated_across_pages(self):
+    def test_visible_pull_request_references_are_deduplicated_across_pages(self):
         client = GitHubClient()
         link = f'<a href="https://github.com/{REPOSITORY}/issues/7">#7</a>'
         body = f"<p>Regression test for issue {link}</p>"
         opened = cross_reference(body, 18)
         merged = cross_reference(body, 19, "MERGED", base_branch="dev", merged_at=STAMP)
+        closed = cross_reference(f"<p>Fixes {link}</p>", 24, "CLOSED")
         invalid_url = cross_reference(body, 20, "MERGED", merged_at=STAMP)
         invalid_url["source"]["url"] += "?invalid"
-        first = pull_request_link_response(timeline=[opened, merged], next_cursor="more")
+        first = pull_request_link_response(timeline=[opened, merged, closed], next_cursor="more")
         second = pull_request_link_response(timeline=[
             opened,
             invalid_url,
             cross_reference(f"<blockquote>{body}</blockquote>", 21),
             cross_reference(f"<p><code>{link}</code></p>", 22),
             cross_reference(f"<p><del>{link}</del></p>", 23),
-            cross_reference(body, 24, "CLOSED"),
-            cross_reference(body, 25, repository="other/project"),
+            closed,
             cross_reference(body.replace("/issues/7", "/issues/70"), 26),
             cross_reference("<p>Regression test for issue #7</p>", 27),
             cross_reference(f"<!-- {body} -->", 28),
+            cross_reference(f"<blockquote>{body}</blockquote>", 29, "CLOSED"),
         ])
         with patch.object(client, "_request_json", side_effect=[first, second]) as query:
             self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
                 {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/18"},
                 {"state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/19",
                  "base_branch": "dev", "merged_at": STAMP},
+                {"state": "CLOSED", "url": f"https://github.com/{REPOSITORY}/pull/24"},
             ]))
             self.assertEqual([call.kwargs["payload"]["variables"]["after"] for call in query.call_args_list],
                              [None, "more"])
         with patch.object(client, "_request_json", side_effect=[first, second]):
             self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7), (None, None))
+
+    def test_public_cross_repository_prs_are_advisory_when_they_link_to_the_issue(self):
+        client = GitHubClient()
+        link = f'<a href="https://github.com/{REPOSITORY}/issues/7">owner/example#7</a>'
+        body = f"<p>Fixes the configuration error in {link}.</p>"
+        opened = cross_reference(body, 19, repository="upstream/library")
+        merged = cross_reference(body, 20, "MERGED", repository="upstream/library", merged_at=STAMP)
+        private = cross_reference(body, 21, repository="private/library")
+        private["source"]["repository"]["isPrivate"] = True
+        malformed = cross_reference(body, 22, repository="upstream/library")
+        malformed["source"]["url"] += "?invalid"
+        wrong_issue = cross_reference(body.replace("/issues/7", "/issues/70"), 23, repository="upstream/library")
+        bare_number = cross_reference("<p>Fixes #7</p>", 24, repository="upstream/library")
+        quoted = cross_reference(f"<blockquote>{body}</blockquote>", 25, repository="upstream/library")
+        removed_link = cross_reference("<p>Updated description</p>", 26, repository="upstream/library")
+        nodes = [opened, merged, private, malformed, wrong_issue, bare_number, quoted, removed_link]
+        with patch.object(client, "_request_json", return_value=pull_request_link_response(timeline=nodes)):
+            self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                {"state": "OPEN", "url": "https://github.com/upstream/library/pull/19", "source": "cross_repository"},
+                {"state": "MERGED", "url": "https://github.com/upstream/library/pull/20",
+                 "base_branch": "develop", "merged_at": STAMP, "source": "cross_repository"},
+            ]))
 
     def test_confirmed_claims_take_precedence_over_visible_references(self):
         client = GitHubClient()

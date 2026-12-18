@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from .github import GitHubError, validate_repo
+from .github import MAINTAINER_ASSOCIATIONS as _MAINTAINERS, GitHubError, validate_repo
 
 
 _PR_PAGE_SIZE = 50
@@ -21,7 +21,6 @@ _MAX_DISCUSSION_REQUESTS = 40
 _DISCUSSION_AGE = timedelta(days=14)
 _LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 _SHA = re.compile(r"[a-fA-F0-9]{40}")
-_MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 _DISCUSSION = """
   pageInfo { hasPreviousPage startCursor }
@@ -389,6 +388,35 @@ class _InvalidCursor(GitHubError):
     pass
 
 
+def _partial_inventory_data(payload):
+    data = payload.get("data")
+    viewer = data.get("viewer") if isinstance(data, dict) else None
+    pulls = viewer.get("pullRequests") if isinstance(viewer, dict) else None
+    nodes = pulls.get("nodes") if isinstance(pulls, dict) else None
+    errors = payload.get("errors")
+    if not isinstance(nodes, list) or not isinstance(errors, list):
+        return None
+
+    missing = {index for index, node in enumerate(nodes) if node is None}
+    if not missing or len(missing) == len(nodes):
+        return None
+
+    reported = set()
+    for error in errors:
+        path = error.get("path") if isinstance(error, dict) else None
+        if (
+            not isinstance(path, list)
+            or len(path) != 4
+            or path[:3] != ["viewer", "pullRequests", "nodes"]
+            or type(path[3]) is not int
+            or path[3] not in missing
+            or error.get("type") != "INTERNAL"
+        ):
+            return None
+        reported.add(path[3])
+    return data if reported == missing else None
+
+
 class GitHubPullRequests:
     """Read bounded GraphQL queries with the active github.com CLI credential."""
 
@@ -455,6 +483,14 @@ class GitHubPullRequests:
             raise _GatewayTimeout(
                 "GitHub could not complete this page. Continue from the saved cursor."
             )
+        if (
+            query == _INVENTORY
+            and isinstance(payload, dict)
+            and not re.search(rb"\bHTTP [45]\d\d\b", result.stderr or b"")
+        ):
+            partial = _partial_inventory_data(payload)
+            if partial is not None:
+                return partial
         if result.returncode:
             raise GitHubError(
                 "GitHub CLI could not read pull requests. Check gh auth status and GitHub availability."
@@ -521,6 +557,8 @@ def _connection(value, size, more_field, cursor_field):
 
 
 def _pull_request(pr):
+    if pr is None:
+        raise GitHubError("GitHub could not read a pull request on this inventory page.")
     if isinstance(pr, dict) and type(pr.get("number")) is int and pr["number"] > 0:
         repository = pr.get("repository")
         repo = repository.get("nameWithOwner") if isinstance(repository, dict) else None
@@ -777,7 +815,12 @@ def _monitor(store, client, max_pages, *, include_drafts):
             store._save_page(prefix, cycle, changes, include_drafts=include_drafts)
         )
         if after is None:
-            result["complete"] = True
+            result["complete"] = cycle.pending is not None
+            if not result["complete"] and not result["errors"]:
+                result["errors"].append(
+                    "An earlier inventory page was incomplete. "
+                    "The next run starts a new inventory cycle."
+                )
             break
     result["checked"] = len(checked)
     result["cycle_checked"] = cycle.checked

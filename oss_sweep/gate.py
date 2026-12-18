@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 
 from .bundle import git_context
+from .github import GitHubClient, agreement_comment
 from .proposals import check_diff
 from .repositories import normalize_repository
 
@@ -19,6 +20,9 @@ baseline, regression coverage, compatibility and omitted context. Look for a cou
 Abstain if evidence is incomplete. Return only JSON with verdict (approve, revise or abstain)
 and reason (one specific sentence). No patch or test claims."""
 PLATFORMS = ("linux", "windows")
+FEATURE_LABEL = re.compile(
+    r"feature|enhancement|proposal|suggestion|wishlist", re.IGNORECASE
+)
 
 
 def project_url(value):
@@ -201,6 +205,8 @@ def templates(identity):
     evidence = {
         "identity": identity,
         "author": "",
+        "change_type": "",
+        "design_agreement": "",
         "before": "",
         "after": "",
         "change": "",
@@ -256,12 +262,46 @@ def save_audit(state, identity, raw, usage, error=None):
     return {**record, "review": str(path)}
 
 
+def design_link(task, identity, evidence):
+    """Classify the change and locate a feature's recorded design agreement."""
+    kind = evidence.get("change_type")
+    if kind not in ("fix", "feature"):
+        raise ValueError("Declare change_type as fix or feature")
+    issue = task.get("issue", {})
+    if kind == "fix":
+        marked = [
+            label for label in issue.get("labels", []) if FEATURE_LABEL.search(label)
+        ]
+        if marked:
+            raise ValueError(
+                f"Issue label {marked[0]!r} marks a feature. "
+                "Declare change_type feature and link the maintainer's design agreement"
+            )
+        return None
+    if "number" not in issue:
+        raise ValueError(
+            "Open a feature PR only for an issue where a maintainer agreed on the design"
+        )
+    repository = identity["project"].removeprefix("https://github.com/")
+    url = evidence.get("design_agreement")
+    agreement_comment(url, repository, issue["number"])
+    return {"repository": repository, "number": issue["number"], "url": url}
+
+
+def verify_design(link):
+    """Check on GitHub that a maintainer other than the publisher wrote the agreement."""
+    client = GitHubClient()
+    return client.design_agreement(
+        link["repository"], link["number"], link["url"], client.viewer_login()
+    )
+
+
 def _literal(value):
     value = value.replace("@", "@\u200b").replace("<", "&lt;").replace(">", "&gt;")
     return re.sub(r"([\\\[\]`*_#|!~])", r"\\\1", value)
 
 
-def draft(task, identity, review, evidence):
+def draft(task, identity, review, evidence, verify=None):
     if review.get("identity") != identity or evidence.get("identity") != identity:
         raise ValueError(
             "Review and evidence must match this project, task, base, head and patch"
@@ -276,6 +316,7 @@ def draft(task, identity, review, evidence):
         raise ValueError("Independent review requires investigation. " + reason)
     if evidence.get("deduplicated") is not True:
         raise ValueError("Check related issues and existing changes first")
+    link = design_link(task, identity, evidence)
     fields = {
         k: _literal(_text(evidence.get(k), k))
         for k in ("before", "after", "change", "related_work", "limitations")
@@ -305,6 +346,7 @@ def draft(task, identity, review, evidence):
     ]
     if "issue" in task:
         lines += ["Related issue " + task["issue"]["url"], ""]
+    design_at = len(lines)
     lines += [
         "## Validation",
         "",
@@ -346,6 +388,14 @@ def draft(task, identity, review, evidence):
         fields["limitations"],
         "",
     ]
+    if link:
+        if verify is None:
+            raise ValueError("Verify the maintainer's design agreement on GitHub")
+        verify(link)
+        lines[design_at:design_at] = [
+            f"A maintainer agreed on this design in {link['url']}.",
+            "",
+        ]
     return "\n".join(lines)
 
 
@@ -452,7 +502,10 @@ def add_gate_parser(commands):
     for name, description in (
         ("prepare", "Export a blind review prompt and blank evidence forms"),
         ("audit", "Request a fresh, budgeted reviewer session"),
-        ("check", "Check evidence and render a local PR draft"),
+        (
+            "check",
+            "Check evidence and any feature's design agreement; render a local PR draft",
+        ),
         ("reserve", "Check evidence and consume one coordinator slot without posting"),
     ):
         command = actions.add_parser(name, help=description)
@@ -513,7 +566,7 @@ def gate_command(args, config, state):
         )
     review = parse_object(cli._read_text(args.review))
     evidence = parse_object(cli._read_text(args.evidence))
-    body = draft(task, identity, review, evidence)
+    body = draft(task, identity, review, evidence, verify_design)
     key = hashlib.sha256(body.encode()).hexdigest()[:16]
     path = cli._atomic_write(directory / f"draft-{key}.md", body)
     result = {"status": "evidence_checked", "publication": "local_only"}

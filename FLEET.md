@@ -99,7 +99,7 @@ Use the printed review path in place of `review.json`. The audit caps output at 
 
 Run the same regression against the base and patched commit in isolated Linux and Windows environments. If the test is new, supply the same test fixture to the base. Confirm the failure describes the reported behavior. A missing test module or broken setup invalidates the comparison. Run the relevant suite on the head. Keep provider credentials and personal directories out of the test environments.
 
-Fill `evidence.json` with distinct before and after behavior, the change, related work, limitations and the author ID. Set `deduplicated` after checking current work. For each platform record the environment, exact commands, observed failure, artifact location and integer exit codes. The regression must fail on the base and pass on the head. The head suite must pass.
+Fill `evidence.json` with distinct before and after behavior, the change, related work, limitations and the author ID. Set `deduplicated` after checking current work. Set `change_type` to `fix` or `feature`. A feature needs `design_agreement`, the URL of the issue or issue comment where a maintainer agreed on the design. The gate rejects `fix` for an issue with a feature, enhancement, proposal, suggestion or wishlist label. For a feature it checks with `GITHUB_TOKEN` or `GH_TOKEN` that the agreement's author is an owner, member or collaborator of the repository and a different account from the token's. For each platform record the environment, exact commands, observed failure, artifact location and integer exit codes. The regression must fail on the base and pass on the head. The head suite must pass.
 
 ```sh
 python -m oss_sweep gate check task.json --checkout ./project --head HEAD_SHA --review review.json --evidence evidence.json
@@ -109,7 +109,7 @@ The gate checks the task's source hashes against Git and binds the forms to the 
 
 ## 6. Reserve once on the coordinator
 
-Transfer the task, both Git commits, review and evidence to the coordinator. Verify the project's contribution policy, consent, current head and duplicate status. Set the daily limit to one initially. Record the actual permission reference. Replace `EXTERNAL_COUNT` with today's number of additional campaign PRs for this project outside the ledger, including drafts.
+Transfer the task, both Git commits, review and evidence to the coordinator. Verify the project's contribution policy, consent, current head and duplicate status. Set the daily limit to one initially. Record the actual permission reference. Replace `EXTERNAL_COUNT` with today's number of additional campaign PRs for this project outside the ledger, including drafts. A `pr-limit` count includes PRs opened from today's reservations. Subtract them, because the gate already counts each reservation.
 
 ```sh
 python -m oss_sweep gate enroll https://github.com/OWNER/REPO --limit 1 --consent "MAINTAINER_PERMISSION_REFERENCE"

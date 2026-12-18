@@ -178,13 +178,63 @@ class PullRequestFeedbackTests(unittest.TestCase):
         self.assertTrue(sources["conversation"]["complete"])
         self.assertIn("unread", sources["inline"])
 
-    def test_rejects_a_different_author_without_fetching_their_feedback(self):
+    def test_search_skips_other_authors_and_keeps_matching_feedback(self):
         client = client_for({
-            ("/search/issues", 1): ({"total_count": 1, "incomplete_results": False,
-                                     "items": [search_result(user={"login": "other"})]}, None),
+            ("/search/issues", 1): ({"total_count": 3, "incomplete_results": False, "items": [
+                search_result(),
+                search_result(5, user={"login": "Copilot"}),
+                search_result(6),
+            ]}, None),
+            (f"{BASE}/issues/4/comments", 1): ([feedback_item(10)], None),
+            (f"{BASE}/pulls/4/reviews", 1): ([], None),
+            (f"{BASE}/pulls/4/comments", 1): ([], None),
+            (f"{BASE}/issues/6/comments", 1): ([], None),
+            (f"{BASE}/pulls/6/reviews", 1): ([
+                feedback_item(12, submitted_at=STAMP, state="CHANGES_REQUESTED"),
+            ], None),
+            (f"{BASE}/pulls/6/comments", 1): ([], None),
         })
-        with self.assertRaisesRegex(GitHubError, "requested author"):
-            read_pull_request_feedback(client, REPO, "contributor")
+        result = read_pull_request_feedback(client, REPO, "contributor", limit=3)
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["requests"]["used"], 8)
+        self.assertEqual(result["search"]["total_matches"], 3)
+        self.assertIsNone(result["search"]["next_page"])
+        self.assertEqual(result["search"]["skipped_author_matches"], [
+            {"number": 5, "author": "Copilot", "url": f"https://github.com/{REPO}/pull/5"},
+        ])
+        first, last = result["pull_requests"]
+        self.assertEqual((first["number"], last["number"]), (4, 6))
+        self.assertEqual(first["feedback"]["conversation"]["items"][0]["id"], 10)
+        self.assertEqual(last["feedback"]["reviews"]["items"][0]["id"], 12)
+
+    def test_search_still_rejects_malformed_or_repeated_other_author_items(self):
+        other = search_result(user={"login": "Copilot"})
+        for matches, error in (
+            ([search_result(user=None)], "Malformed GitHub pull request author"),
+            ([dict(other, html_url="https://github.com/other/example/pull/4")],
+             "Malformed GitHub pull request"),
+            ([other, other], "Repeated GitHub pull request"),
+        ):
+            with self.subTest(error=error):
+                client = client_for({
+                    ("/search/issues", 1): ({"total_count": len(matches),
+                                             "incomplete_results": False, "items": matches}, None),
+                })
+                with self.assertRaisesRegex(GitHubError, error):
+                    read_pull_request_feedback(client, REPO, "contributor")
+
+    def test_cli_reports_skipped_authors_and_keeps_partial_metadata(self):
+        client = client_for({
+            ("/search/issues", 1): ({"total_count": 2, "incomplete_results": True,
+                                     "items": [search_result(user={"login": "Copilot"})]}, NEXT),
+        })
+        with patch("oss_sweep.cli.GitHubClient", return_value=client):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(main(["pr-feedback", REPO, "--author", "contributor", "--limit", "1"]), 2)
+        self.assertIn("Skipped #4 by Copilot", output.getvalue())
+        self.assertIn("incomplete search results", output.getvalue())
+        self.assertIn("--page 2", output.getvalue())
 
     def test_cli_reports_partial_search_without_configuration_or_state(self):
         client = client_for({

@@ -20,11 +20,12 @@ from uuid import uuid4
 from .budget import BudgetLedger
 from .config import DEFAULT_CONFIG, issue_exclusions, load_config, update_config
 from .github import (
-    GitHubClient, GitHubError, GitHubIssueReadError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT, validate_base_branch,
+    DesignAgreementError, GitHubClient, GitHubError, GitHubIssueReadError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT,
+    validate_base_branch,
 )
 from . import providers
 from .proposals import check_diff, parse_proposal
-from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, task_id, validate_task
+from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, publication_hints, task_id, validate_task
 from .queue import TaskQueue
 from .worker import run_worker, validate_options
 from .diagnostics import diagnose
@@ -632,6 +633,16 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             if scan.get("rate_limited"):
                 rate_limited = True
                 break
+            if args.skip_linked_prs and records:
+                try:
+                    hints = publication_hints(client._active_public_repo(repository))
+                except GitHubRateLimitError:
+                    raise
+                except GitHubError as error:
+                    scan["publication_hint_error"] = str(error)
+                else:
+                    if hints:
+                        scan["publication_hints"] = hints
             if not (prepare_tasks or screen_only):
                 continue
             source = IssueSource(client, repository, base_branch=args.base_branch) if prepare_tasks else None
@@ -1127,6 +1138,8 @@ def _parser():
     alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
     triage = commands.add_parser("ci-triage", help="Classify failing checks on pull requests against the base branch (read-only)")
     triage.add_argument("prs", nargs="+", metavar="PR", help="OWNER/REPO#N or https://github.com/OWNER/REPO/pull/N")
+    triage.add_argument("--peer-prs", type=int, default=0, metavar="N",
+                        help="Compare checks without a base result with the N latest PRs by other authors (default 0, at most 20)")
     fleet = commands.add_parser("fleet", help="Partition a text inventory into stable per-PC repository lists")
     fleet.add_argument("inventory", type=Path)
     fleet.add_argument("--workers", type=int, required=True)
@@ -1160,6 +1173,11 @@ def _parser():
     pr_limit.add_argument("--author", required=True, help="GitHub login to count")
     pr_limit.add_argument("--limit", required=True, type=int, help="Maximum pull requests in the selected window")
     pr_limit.add_argument("--since", help="Inclusive UTC start date or timestamp (default: current UTC day)")
+    pr_design = commands.add_parser("pr-design", help="Check a maintainer's design agreement before a feature pull request")
+    pr_design.add_argument("repo", metavar="OWNER/REPO")
+    pr_design.add_argument("--issue", required=True, type=int, help="Issue that the pull request addresses")
+    pr_design.add_argument("--agreement", required=True, help="URL of the issue or comment where a maintainer agreed on the design")
+    pr_design.add_argument("--author", required=True, help="GitHub login that will open the pull request")
     discover = commands.add_parser("discover", help="Find a bounded set of public GitHub repositories")
     discovery_source = discover.add_mutually_exclusive_group(required=True)
     discovery_source.add_argument("--query", help="GitHub repository search query")
@@ -1276,6 +1294,11 @@ def _parser():
     feedback.add_argument("--pull-request", type=int, action="append", default=[], metavar="NUMBER",
                           help="Read a known pull request directly. Repeat for up to 20 PRs.")
     feedback.add_argument("--max-pages", type=int, default=2, help="Pages per feedback source and pull request (1–10)")
+    pr_search = commands.add_parser("pr-search", help="Find public PRs by a phrase in their titles or descriptions")
+    pr_search.add_argument("repo", metavar="OWNER/REPO")
+    pr_search.add_argument("phrase", help="One phrase or code identifier to search for")
+    pr_search.add_argument("--limit", type=int, default=20, help="Pull requests per search page (1–50)")
+    pr_search.add_argument("--page", type=int, default=1, help="GitHub search page, starting at 1")
     for command in dict.fromkeys(commands.choices.values()):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     return parser
@@ -1314,7 +1337,7 @@ def main(argv=None, *, managed_launcher=None):
             _emit({"status": "inbox", "alerts": AlertStore(state).list(active_only=not args.all)})
             return 0
         if args.command == "ci-triage":
-            result = ci_triage.triage(args.prs)
+            result = ci_triage.triage(args.prs, peer_prs=args.peer_prs)
             _emit(result)
             return 2 if any("error" in report for report in result["reports"]) else 0
         if args.command == "fleet":
@@ -1358,6 +1381,16 @@ def main(argv=None, *, managed_launcher=None):
             _emit({"status": "pr_limit_checked", "repository": args.repo, "author": args.author,
                    **window, "opened": opened, "limit": args.limit, "remaining": remaining})
             return 0 if remaining else 1
+        if args.command == "pr-design":
+            client = GitHubClient()
+            target = {"repository": args.repo, "issue": args.issue}
+            try:
+                agreement = client.design_agreement(args.repo, args.issue, args.agreement, args.author)
+            except DesignAgreementError as error:
+                _emit({"status": "design_not_agreed", **target, "error": str(error)})
+                return 1
+            _emit({"status": "design_agreed", **target, **agreement})
+            return 0
         if args.command == "discover":
             client = GitHubClient()
             if args.starred_by is not None:
@@ -1380,6 +1413,10 @@ def main(argv=None, *, managed_launcher=None):
                                                 numbers=args.pull_request)
             _emit(result)
             return 0 if result["complete"] else 2
+        if args.command == "pr-search":
+            result = GitHubClient().search_pull_requests(args.repo, args.phrase, limit=args.limit, page=args.page)
+            _emit(result)
+            return 2 if result["incomplete_results"] else 0
         planning = args.command in ("gate", "bundle", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
         using_default_limits = planning and not config_path.is_file()
         if not config_path.is_file() and not planning:
@@ -1425,8 +1462,8 @@ def main(argv=None, *, managed_launcher=None):
             _emit(summary)
         return 0
     except (ValueError, OSError, sqlite3.Error, GitHubError, providers.ProviderError, InvalidOperation) as error:
-        if args.command == "pr-feedback":
-            _emit({"status": "error", "error": str(error), "next_command": "python -m oss_sweep pr-feedback --help"},
+        if args.command in ("pr-feedback", "pr-search"):
+            _emit({"status": "error", "error": str(error), "next_command": f"python -m oss_sweep {args.command} --help"},
                   sys.stderr)
             return 2
         message = (f"Configuration already exists at {config_path}. Check setup with: python -m oss_sweep doctor"
@@ -1435,6 +1472,9 @@ def main(argv=None, *, managed_launcher=None):
         if args.command == "pr-limit":
             event["next_command"] = ("Retry the GitHub limit check before opening a pull request."
                                      if isinstance(error, GitHubError) else "python -m oss_sweep pr-limit --help")
+        elif args.command == "pr-design":
+            event["next_command"] = ("Retry the design check before opening a feature pull request."
+                                     if isinstance(error, GitHubError) else "python -m oss_sweep pr-design --help")
         elif not config_path.is_file() and args.command not in (
             "managed", "demo", "skill", "monitor", "alerts", "ci-triage", "fleet", "gate", "bundle",
             "discover", "pr-feedback", "queue", "repos", "issues", "prepare", "export-task",
