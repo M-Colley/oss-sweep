@@ -14,9 +14,10 @@ import subprocess
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oss_sweep import cli, gate, providers
+from oss_sweep.github import DesignAgreementError
 from oss_sweep.tasks import task_id, validate_task
 
 
@@ -42,6 +43,7 @@ def _forms(identity):
     )
     evidence.update(
         author="author-01",
+        change_type="fix",
         before="A mean of 1 and 2 returned 1.",
         after="A mean of 1 and 2 returns 1.5.",
         change="Use true division.",
@@ -306,6 +308,63 @@ class EvidenceTests(unittest.TestCase):
                 targets[area][key] = value
                 with self.assertRaises(ValueError):
                     gate.draft(task, identity, candidate, proof)
+
+
+class DesignAgreementTests(unittest.TestCase):
+    def setUp(self):
+        self.identity = _identity(1)
+        self.review, self.evidence = _forms(self.identity)
+        self.url = PROJECT + "/issues/7#issuecomment-99"
+        self.task = {
+            "id": self.identity["task_id"],
+            "issue": {
+                "number": 7,
+                "url": PROJECT + "/issues/7",
+                "labels": ["Feature idea :fire:"],
+            },
+        }
+
+    def test_features_need_a_verified_maintainer_agreement_on_their_issue(self):
+        with self.assertRaisesRegex(ValueError, "marks a feature"):
+            gate.draft(self.task, self.identity, self.review, self.evidence)
+        self.evidence.update(change_type="feature", design_agreement=self.url)
+        verify = Mock()
+        body = gate.draft(self.task, self.identity, self.review, self.evidence, verify)
+        verify.assert_called_once_with(
+            {"repository": "owner/project", "number": 7, "url": self.url}
+        )
+        self.assertIn(f"A maintainer agreed on this design in {self.url}.", body)
+        self.assertLess(body.index("Related issue"), body.index("agreed on this"))
+        cases = [
+            ("change_type", ""),
+            ("change_type", "refactor"),
+            ("design_agreement", ""),
+            ("design_agreement", PROJECT + "/issues/8#issuecomment-99"),
+            ("design_agreement", "https://github.com/other/project/issues/7"),
+            ("design_agreement", PROJECT + "/pull/7#issuecomment-99"),
+        ]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                proof = {**self.evidence, key: value}
+                with self.assertRaises(ValueError):
+                    gate.draft(self.task, self.identity, self.review, proof, verify)
+        with self.assertRaisesRegex(ValueError, "Verify"):
+            gate.draft(self.task, self.identity, self.review, self.evidence)
+        issueless = {"id": self.task["id"]}
+        with self.assertRaisesRegex(ValueError, "issue"):
+            gate.draft(issueless, self.identity, self.review, self.evidence, verify)
+        verify.side_effect = DesignAgreementError("No maintainer wrote it")
+        with self.assertRaisesRegex(ValueError, "No maintainer"):
+            gate.draft(self.task, self.identity, self.review, self.evidence, verify)
+
+    def test_verification_treats_the_token_account_as_the_publisher(self):
+        link = {"repository": "owner/project", "number": 7, "url": self.url}
+        with patch.object(gate, "GitHubClient") as client:
+            client.return_value.viewer_login.return_value = "publisher"
+            gate.verify_design(link)
+        client.return_value.design_agreement.assert_called_once_with(
+            "owner/project", 7, self.url, "publisher"
+        )
 
 
 class CoordinatorTests(unittest.TestCase):

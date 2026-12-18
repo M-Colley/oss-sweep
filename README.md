@@ -61,7 +61,7 @@ python -m unittest discover -s tests -p test_gate.py -v
 
 - `fleet` assigns each project to one numbered PC. Workers reuse verified Git blobs and [offline bundles](BUNDLE.md) from existing GitHub, GitLab or Codeberg checkouts.
 - [`supervise`](RECOVERY.md) runs bounded batches, waits for allowance resets and isolates uncertain calls after a restart. Use Task Scheduler or a systemd timer to invoke it periodically.
-- `gate prepare` exports a blind review packet. `gate audit` requests a fresh, budgeted review. `gate check` validates supplied evidence and produces a local PR draft.
+- `gate prepare` exports a blind review packet. `gate audit` requests a fresh, budgeted review. `gate check` validates supplied evidence, including a maintainer's design agreement for a feature, and produces a local PR draft.
 - `gate enroll`, `gate reserve` and `gate pause` manage one coordinator's local submission ledger. Enrollment defaults to one reservation per project per UTC day, with a maximum of ten. A separate authorized publisher submits the PR.
 - [`monitor --desktop --inbox PR-Inbox.html`](ALERTS.md) reads your authored GitHub PRs and saves a searchable intervention list.
 
@@ -72,9 +72,12 @@ python -m unittest discover -s tests -p test_gate.py -v
 ```sh
 python -m oss_sweep ci-triage OWNER/REPO#123
 python -m oss_sweep --json ci-triage https://github.com/OWNER/REPO/pull/123
+python -m oss_sweep ci-triage --peer-prs 5 OWNER/REPO#123 OWNER/REPO#124
 ```
 
-Each failing check gets one verdict, such as `added_lines`, `also_fails_on_base` or `no_baseline`. A verdict guides the next inspection and does not prove the cause of a failure. See the [workflow notes](skills/oss-sweep/references/workflows.md#triage-failing-checks-on-a-pull-request).
+Pass several pull requests of one repository in one call. The call then reads each base commit once. Some checks run only on pull requests and have no base result. `--peer-prs 5` compares them with the five latest pull requests by other authors. It reports `fails_on_peer_prs` when the same check fails on most of those with a result, and on at least two.
+
+Each failing check gets one verdict, such as `added_lines`, `also_fails_on_base`, `stale_pr_run` or `no_baseline`. `stale_pr_run` means that the check passed on the base branch after it failed on the pull request. A verdict guides the next inspection and does not prove the cause of a failure. See the [workflow notes](skills/oss-sweep/references/workflows.md#triage-failing-checks-on-a-pull-request).
 
 ## Use it as an agent skill
 
@@ -164,7 +167,15 @@ python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 10 --since 2026-12
 
 The command reads the repository's pull requests in creation order and counts drafts, closed PRs and merged PRs from the requested author. The default window is the current UTC date. Pass `--since YYYY-MM-DD` to count from that date's UTC midnight, or supply a timestamp with seconds and a `Z` or `+00:00` suffix. The selected start and the check's UTC start time are inclusive. When both a daily and a campaign cap apply, run both checks.
 
-The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots.
+The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots. The count includes PRs opened from `gate reserve` slots. Subtract those before you pass the count to `gate reserve --external-count`, because the gate already counts its own reservations.
+
+## Check a design agreement
+
+```powershell
+python -m oss_sweep pr-design OWNER/REPO --issue 7 --agreement https://github.com/OWNER/REPO/issues/7#issuecomment-123 --author USER --json
+```
+
+Run this check before opening a pull request that adds a feature or settles an open design choice. The agreement must be the issue itself or one of its comments. Its author must be a person with the author association `OWNER`, `MEMBER` or `COLLABORATOR` and a different account from `--author`. The command exits with `0` when these conditions hold, `1` when they fail, and `2` when it cannot read GitHub. The author and the independent reviewer confirm that the comment endorses the implemented design.
 
 ## Scan issues and prepare fixes
 
@@ -204,7 +215,7 @@ Add `--skip-linked-prs` to an inventory to list only issues where the check did 
 
 The check uses `GITHUB_TOKEN` or `GH_TOKEN` and counts each issue checked toward `--max-tasks`. It reads up to three pages of timeline references per issue. The report includes one linked open PR for each issue skipped. When work is deferred, the report gives a cached continuation command that starts after the last attempt. A failed or incomplete lookup leaves the issue available for a later retry by issue number. When both filters are enabled, the assignment check runs first.
 
-When the scan finds no confirmed work claim for an issue, `pull_request_references` lists open or merged PRs in the same repository whose current descriptions still visibly link to that issue. The report also includes links in the issue description to open or merged PRs in the same repository. A reference leaves the issue eligible for preparation and flags the PR for manual review.
+When the scan finds no confirmed work claim for an issue, `pull_request_references` lists public open or merged PRs whose current descriptions visibly link to that issue. JSON marks PRs in another repository with `"source": "cross_repository"`. Check whether they fix an upstream dependency before starting work. The report also includes links in the issue description to open or merged PRs in the same repository. A reference leaves the issue eligible for preparation and flags the PR for manual review.
 
 Add `--include-pr-title-references` with `--skip-linked-prs` to also find bare issue numbers such as `(#31)` in open PR titles. The advisory reads up to 100 of the most recently updated open PR titles per repository. JSON marks these references with `"source": "title"`. Review the linked PR before starting a patch.
 
@@ -215,6 +226,8 @@ Repeated `--prepare` batches skip previously prepared issues, advancing to later
 `prepare`, `issues --prepare`, `issues --enqueue`, and `upgrade-libs` use each repository's default branch for source. Pass `--base-branch dev` when the project requires work against `dev`. The task records the requested branch and its pinned commit. Use `--refresh` when changing the branch for an already prepared issue.
 
 Preparation failures are recorded separately and skipped in later batches, so one unresolved failure cannot keep other issues out of the batch. Retry deliberately with `issues OWNER/REPO --issue N --prepare --refresh`, replacing `N` with the affected issue number. The same refresh flag regenerates previously prepared work; older queued snapshots remain unchanged.
+
+Issue link screening reports GitHub pull request creation restrictions for repositories with matching issues. These notices appear alongside issue coverage and in each repository's `publication_hints` JSON field when applicable.
 
 `--max-tasks` defaults to 20 across the entire invocation. It bounds preparation attempts, including open PR checks when `--skip-linked-prs` is set. `--enqueue` implies preparation; previously queued work is not automatically replayed. `--out PATH` selects the scan manifest, with coverage and prepared task paths. `--dry-run` saves no manifest/task files and updates neither issue catalog nor queue, while still allowing evidence reads.
 
