@@ -329,9 +329,22 @@ def _pr_feedback(data):
 _CI_LEGEND = ("Verdicts: added_lines = warning or failure annotation on a line the PR added; "
               "also_fails_on_base = also fails on the base branch; compare details before dismissing; "
               "unchanged_lines_only = only warnings on lines the PR did not add; "
+              "stale_pr_run = passes on the base branch in a run that finished after this failure; update the branch or rerun first; "
               "only_on_pr = passes on the base branch; "
+              "fails_on_peer_prs = fails on most of the compared PRs by other authors, and on at least two; compare details before dismissing; "
               "workflow_fails_on_base = a check of the same workflow fails on the base branch; compare details before dismissing; "
-              "no_baseline = no basis for comparison.")
+              "no_baseline = none of these; read the log.")
+
+
+def _ci_peers(peers):
+    numbers = "; ".join(
+        f"{outcome} " + ", ".join(f"#{_text(number)}" for number in peers[outcome])
+        for outcome in ("failing", "passing") if peers[outcome]
+    )
+    if not numbers:
+        return "no recent result"
+    failing = len(peers["failing"])
+    return f"{failing} of {failing + len(peers['passing'])} fail ({numbers})"
 
 
 def _ci_triage_lines(data):
@@ -347,7 +360,12 @@ def _ci_triage_lines(data):
             counts = item.get("annotations", {})
             note = " possibly truncated" if item.get("possibly_truncated") else ""
             matched = f" ({_text(item['base_match'])} @{_text(item.get('base_commit'))[:7]})" if item.get("base_match") else ""
-            lines.append("  " + _text(item.get("verdict")) + " | " + _text(item.get("name")) + " | base: " + _text(item.get("base_conclusion")) + matched
+            details = ""
+            if item.get("verdict") == "stale_pr_run":
+                details = f" | failed {_text(item.get('completed_at'))}, base passed {_text(item.get('base_completed_at'))}"
+            if item.get("peers"):
+                details += " | peers: " + _ci_peers(item["peers"])
+            lines.append("  " + _text(item.get("verdict")) + " | " + _text(item.get("name")) + " | base: " + _text(item.get("base_conclusion")) + matched + details
                          + " | annotations: " + (", ".join(f"{key} {_text(counts[key])}" for key in ("added", "unchanged", "outside", "unknown", "generic", "notice")
                                                        if counts.get(key)) or "none") + note)
         workflow_labels = {"startup_failure": "Workflow startup failure", "action_required": "Workflow requires action"}

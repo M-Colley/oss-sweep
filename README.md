@@ -72,9 +72,12 @@ python -m unittest discover -s tests -p test_gate.py -v
 ```sh
 python -m oss_sweep ci-triage OWNER/REPO#123
 python -m oss_sweep --json ci-triage https://github.com/OWNER/REPO/pull/123
+python -m oss_sweep ci-triage --peer-prs 5 OWNER/REPO#123 OWNER/REPO#124
 ```
 
-Each failing check gets one verdict, such as `added_lines`, `also_fails_on_base` or `no_baseline`. A verdict guides the next inspection and does not prove the cause of a failure. See the [workflow notes](skills/oss-sweep/references/workflows.md#triage-failing-checks-on-a-pull-request).
+Pass several pull requests of one repository in one call. The call then reads each base commit once. Some checks run only on pull requests and have no base result. `--peer-prs 5` compares them with the five latest pull requests by other authors. It reports `fails_on_peer_prs` when the same check fails on most of those with a result, and on at least two.
+
+Each failing check gets one verdict, such as `added_lines`, `also_fails_on_base`, `stale_pr_run` or `no_baseline`. `stale_pr_run` means that the check passed on the base branch after it failed on the pull request. A verdict guides the next inspection and does not prove the cause of a failure. See the [workflow notes](skills/oss-sweep/references/workflows.md#triage-failing-checks-on-a-pull-request).
 
 ## Use it as an agent skill
 

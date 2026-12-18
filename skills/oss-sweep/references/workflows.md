@@ -138,7 +138,12 @@ Classify each failing check before fixing anything. The command is read-only. It
 
 ```text
 python LAUNCHER --json ci-triage OWNER/REPO#N
+python LAUNCHER --json ci-triage --peer-prs 5 OWNER/REPO#N OWNER/REPO#M
 ```
+
+Pass all pull requests of one repository in one call. The call reads each base commit once, so every pull request is compared with the same base results.
+
+Some checks never run on pushes to the base branch. `--peer-prs N` compares each check without an equivalent base result with the same check on the N latest pull requests by other authors. The `peers` field then lists the pull requests on which it failed and passed, newest first. A check that fails only on the newest of them may have broken recently.
 
 The `workflow_attention` list shows the latest workflows on the exact PR head that failed at startup or require action, including fork workflows waiting for approval. Each entry includes the Actions run URL. These workflows can appear before GitHub creates a check run. For runs without a PR link, the command checks that a single PR uses that head.
 
@@ -147,17 +152,26 @@ Verdicts, first match wins:
 - `added_lines`: a warning or failure annotation falls on a line the pull request added.
 - `also_fails_on_base`: the same check, or the same check in another matrix variant, failed on a recent base commit.
 - `unchanged_lines_only`: every counted annotation is a warning, at least one is on a line the pull request did not add, and none is on an added line.
-- `only_on_pr`: the same check, or a matrix variant of it, reported success on a recent base commit.
-- `workflow_fails_on_base`: only a check of the same workflow matched, and it failed on a recent base commit.
+- `stale_pr_run`: the same check, or a matrix variant of it, succeeded on a recent base commit after it had failed on the pull request. `completed_at` and `base_completed_at` give both times. Update the pull request branch before attributing the failure to the pull request. A rerun is enough only if the cause was outside the repository, such as a package server. GitHub Actions reruns the original merge commit, which lacks later fixes on the base branch. If such a rerun fails, the verdict becomes `only_on_pr`.
+- `only_on_pr`: the same check, or a matrix variant of it, reported success on a recent base commit. That success finished before the failure, or a time is missing.
+- `fails_on_peer_prs`: with `--peer-prs`, the check failed on most of the compared pull requests that have a result for it, and on at least two.
+- `workflow_fails_on_base`: only a check of the same workflow matched, and it failed on the latest base commit with such a check.
 - `no_baseline`: none of the above applies. Read the log.
+
+`base_match` names the closest base result. Only `exact` and `matrix_variant` are equivalent to the pull request's check:
+
+- `exact`: the same check name.
+- `matrix_variant`: the same name with another suffix in parentheses.
+- `workflow`: another check of the same workflow, or the same check with another R version. The suffixes `devel`, `release` and `oldrel-N` state an R version. A name without a suffix can run any version, so it is never equivalent to a name that states one. easystats, for example, runs R-devel in a base job named `ubuntu-latest`.
 
 Limits:
 
 - Line intersection applies to lint, format and type checks. A test failure can land on an unchanged line that the pull request's source change broke.
 - Annotations on the path `.github` or an empty path, and notice-level annotations, are counted and never used as evidence.
 - Base comparison uses successful and failed results among the last 5 commits of the base branch.
-- `also_fails_on_base` and `workflow_fails_on_base` do not show that the pull request added no new failure, so compare details before dismissing.
+- `also_fails_on_base`, `fails_on_peer_prs` and `workflow_fails_on_base` do not show that the pull request added no new failure, so compare details before dismissing.
+- Peer comparison uses at most 20 pull requests. It ignores results that finished more than 90 days before or after the failure, because GitHub deletes Actions logs after 90 days by default.
 - GitHub Actions keeps at most 10 annotations of each level per step. `possibly_truncated` marks runs at that limit, and such runs never get `unchanged_lines_only`.
 - Files without a patch in the diff cannot be classified by line.
-- Reads stop at 30 pages of files, 10 pages of checks, 3 pages of workflow runs and 3 pages of PRs sharing a head branch. A `warnings` entry reports a reached cap or an unavailable workflow lookup.
+- Reads stop at 30 pages of files, 10 pages of checks, 3 pages of workflow runs, 3 pages of PRs sharing a head branch and 3 pages of PRs in the search for peers. A `warnings` entry reports a reached cap, an unavailable workflow lookup or a failed peer comparison.
 - If GitHub fails for one pull request, that pull request gets an `error` entry, the others are still reported and the exit status is 2.
