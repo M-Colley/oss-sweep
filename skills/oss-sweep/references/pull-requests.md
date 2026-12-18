@@ -22,7 +22,8 @@ Use this reference when a maintenance task includes issue triage, patch review o
 6. Establish a concrete failure or performance problem: trigger, affected versions, observed behavior and expected public behavior. Record missing reproduction evidence explicitly.
 7. Choose one cohesive change that a maintainer can assess. Reuse or extend existing work where appropriate; do not publish a competing PR merely because another agent found the same problem. Group fixes to the same function or file into one PR, because parallel PRs that edit the same arguments and changelog entries conflict with each other.
 8. Classify remaining work as actionable, dependent/blocked, already addressed or needing human/domain input. An issue count is not a target for bulk closing or a reason to flood a project with PRs.
-9. When the policy requires assignment, request it on the issue only with publication authority and after the steps above. Wait for the maintainer's answer before opening a PR.
+9. Treat a change as a design change when it adds or changes public API, arguments, defaults, output or dependencies, or when it picks one of several plausible behaviors that the issue leaves open. Open its PR only after a maintainer has agreed on that design in the issue. A maintainer has the GitHub author association `OWNER`, `MEMBER` or `COLLABORATOR`. The agreement names or endorses the design that the PR implements, such as function names, arguments, defaults and behavior. Treat a general invitation to send a PR as an open design question. Without agreement, write no code. The user decides whether to post one concise design proposal in the issue. Before opening the PR, run `python LAUNCHER --json pr-design OWNER/REPO --issue N --agreement URL --author LOGIN` and link the agreement in the PR body.
+10. When the policy requires assignment, request it on the issue only with publication authority and after the steps above. Wait for the maintainer's answer before opening a PR.
 
 Recheck the target branch and relevant pending work before publication. A fix can become obsolete when a dependency, replacement model or related PR lands. Read the issue's new comments immediately before each comment or PR. A fix posted in a comment counts as existing work. Explain the new evidence; close or withdraw public work only when authorized.
 
@@ -70,6 +71,7 @@ The reviewer should check:
 - Whether reported checks actually ran against the submitted head.
 - Whether reported numbers match an independent reference, such as the owning package's estimates or predictions.
 - Whether each closing keyword matches what the PR resolves.
+- Whether a linked maintainer agreement endorses the design that the patch implements.
 - Whether an upstream or pending change makes the patch unnecessary.
 
 The author and reviewer should first resolve disagreements using a reproducer, failing/passing tests, code references, logs or authoritative project documentation. The author fixes the issue or provides a concrete rebuttal, and the reviewer verifies it. Do not turn two agreeing agents into a correctness guarantee.
