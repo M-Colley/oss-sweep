@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from .github import GitHubError, validate_repo
+from .github import MAINTAINER_ASSOCIATIONS as _MAINTAINERS, GitHubError, validate_repo
 
 
 _PR_PAGE_SIZE = 50
@@ -21,7 +21,6 @@ _MAX_DISCUSSION_REQUESTS = 40
 _DISCUSSION_AGE = timedelta(days=14)
 _LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 _SHA = re.compile(r"[a-fA-F0-9]{40}")
-_MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 
 _DISCUSSION = """
   pageInfo { hasPreviousPage startCursor }

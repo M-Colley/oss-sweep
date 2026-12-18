@@ -19,7 +19,8 @@ from uuid import uuid4
 
 from .budget import BudgetLedger
 from .config import DEFAULT_CONFIG, issue_exclusions, load_config, update_config
-from .github import GitHubClient, GitHubError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT, validate_base_branch
+from .github import (DesignAgreementError, GitHubClient, GitHubError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT,
+                     validate_base_branch)
 from . import providers
 from .proposals import check_diff, parse_proposal
 from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, task_id, validate_task
@@ -1151,6 +1152,11 @@ def _parser():
     pr_limit.add_argument("--author", required=True, help="GitHub login to count")
     pr_limit.add_argument("--limit", required=True, type=int, help="Maximum pull requests in the selected window")
     pr_limit.add_argument("--since", help="Inclusive UTC start date or timestamp (default: current UTC day)")
+    pr_design = commands.add_parser("pr-design", help="Check a maintainer's design agreement before a feature pull request")
+    pr_design.add_argument("repo", metavar="OWNER/REPO")
+    pr_design.add_argument("--issue", required=True, type=int, help="Issue that the pull request addresses")
+    pr_design.add_argument("--agreement", required=True, help="URL of the issue or comment where a maintainer agreed on the design")
+    pr_design.add_argument("--author", required=True, help="GitHub login that will open the pull request")
     discover = commands.add_parser("discover", help="Find a bounded set of public GitHub repositories")
     discovery_source = discover.add_mutually_exclusive_group(required=True)
     discovery_source.add_argument("--query", help="GitHub repository search query")
@@ -1349,6 +1355,16 @@ def main(argv=None, *, managed_launcher=None):
             _emit({"status": "pr_limit_checked", "repository": args.repo, "author": args.author,
                    **window, "opened": opened, "limit": args.limit, "remaining": remaining})
             return 0 if remaining else 1
+        if args.command == "pr-design":
+            client = GitHubClient()
+            target = {"repository": args.repo, "issue": args.issue}
+            try:
+                agreement = client.design_agreement(args.repo, args.issue, args.agreement, args.author)
+            except DesignAgreementError as error:
+                _emit({"status": "design_not_agreed", **target, "error": str(error)})
+                return 1
+            _emit({"status": "design_agreed", **target, **agreement})
+            return 0
         if args.command == "discover":
             client = GitHubClient()
             if args.starred_by is not None:
@@ -1426,6 +1442,9 @@ def main(argv=None, *, managed_launcher=None):
         if args.command == "pr-limit":
             event["next_command"] = ("Retry the GitHub limit check before opening a pull request."
                                      if isinstance(error, GitHubError) else "python -m oss_sweep pr-limit --help")
+        elif args.command == "pr-design":
+            event["next_command"] = ("Retry the design check before opening a feature pull request."
+                                     if isinstance(error, GitHubError) else "python -m oss_sweep pr-design --help")
         elif not config_path.is_file() and args.command not in (
             "managed", "demo", "skill", "monitor", "alerts", "ci-triage", "fleet", "gate", "bundle",
             "discover", "pr-feedback", "queue", "repos", "issues", "prepare", "export-task",

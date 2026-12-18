@@ -61,7 +61,7 @@ python -m unittest discover -s tests -p test_gate.py -v
 
 - `fleet` assigns each project to one numbered PC. Workers reuse verified Git blobs and [offline bundles](BUNDLE.md) from existing GitHub, GitLab or Codeberg checkouts.
 - [`supervise`](RECOVERY.md) runs bounded batches, waits for allowance resets and isolates uncertain calls after a restart. Use Task Scheduler or a systemd timer to invoke it periodically.
-- `gate prepare` exports a blind review packet. `gate audit` requests a fresh, budgeted review. `gate check` validates supplied evidence and produces a local PR draft.
+- `gate prepare` exports a blind review packet. `gate audit` requests a fresh, budgeted review. `gate check` validates supplied evidence, including a maintainer's design agreement for a feature, and produces a local PR draft.
 - `gate enroll`, `gate reserve` and `gate pause` manage one coordinator's local submission ledger. Enrollment defaults to one reservation per project per UTC day, with a maximum of ten. A separate authorized publisher submits the PR.
 - [`monitor --desktop --inbox PR-Inbox.html`](ALERTS.md) reads your authored GitHub PRs and saves a searchable intervention list.
 
@@ -165,6 +165,14 @@ python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 10 --since 2026-12
 The command reads the repository's pull requests in creation order and counts drafts, closed PRs and merged PRs from the requested author. The default window is the current UTC date. Pass `--since YYYY-MM-DD` to count from that date's UTC midnight, or supply a timestamp with seconds and a `Z` or `+00:00` suffix. The selected start and the check's UTC start time are inclusive. When both a daily and a campaign cap apply, run both checks.
 
 The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots.
+
+## Check a design agreement
+
+```powershell
+python -m oss_sweep pr-design OWNER/REPO --issue 7 --agreement https://github.com/OWNER/REPO/issues/7#issuecomment-123 --author USER --json
+```
+
+Run this check before opening a pull request that adds a feature or settles an open design choice. The agreement must be the issue itself or one of its comments. Its author must be a person with the author association `OWNER`, `MEMBER` or `COLLABORATOR` and a different account from `--author`. The command exits with `0` when these conditions hold, `1` when they fail, and `2` when it cannot read GitHub. The author and the independent reviewer confirm that the comment endorses the implemented design.
 
 ## Scan issues and prepare fixes
 
