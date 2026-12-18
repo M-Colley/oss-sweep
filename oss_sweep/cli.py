@@ -19,8 +19,10 @@ from uuid import uuid4
 
 from .budget import BudgetLedger
 from .config import DEFAULT_CONFIG, issue_exclusions, load_config, update_config
-from .github import (DesignAgreementError, GitHubClient, GitHubError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT,
-                     validate_base_branch)
+from .github import (
+    DesignAgreementError, GitHubClient, GitHubError, GitHubIssueReadError, GitHubRateLimitError, PR_TITLE_SCAN_LIMIT,
+    validate_base_branch,
+)
 from . import providers
 from .proposals import check_diff, parse_proposal
 from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, publication_hints, task_id, validate_task
@@ -588,8 +590,15 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
                 scan = {"repository": repository, "returned": len(records), "from_cache": True,
                         "complete": False, "coverage": "Cached records only; current GitHub state and full coverage are not verified."}
             elif args.issue:
-                records = [client.issue(repository, number) for number in dict.fromkeys(args.issue)
-                           if not skip_excluded_issue(repository, number)]
+                records = []
+                for number in dict.fromkeys(args.issue):
+                    if skip_excluded_issue(repository, number):
+                        continue
+                    current_issue = number
+                    try:
+                        records.append(client.issue(repository, number))
+                    except GitHubIssueReadError as error:
+                        failures.append({"repository": repository, "issue": number, "error": str(error)})
                 records = [record for record in records if matches_issue(record)]
                 if args.newest_first:
                     records.sort(key=lambda record: record["number"], reverse=True)
