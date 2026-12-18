@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from oss_sweep import cli, providers
+from oss_sweep.github import DesignAgreementError, GitHubError
 from oss_sweep.tasks import build_prompt
 
 
@@ -94,6 +95,21 @@ class CLITests(unittest.TestCase):
                     self.assertEqual(result["opened"], opened)
                     self.assertEqual(result["remaining"], remaining)
                     self.assertEqual(result["utc_date"], count.call_args.args[2].isoformat())
+        self.assertFalse(self.config.exists())
+
+    def test_pr_design_reports_a_maintainers_agreement_through_exit_status(self):
+        self.config = self.root / "absent.toml"
+        url = "https://github.com/owner/project/issues/7#issuecomment-99"
+        agreed = {"url": url, "author": "maintainer", "association": "MEMBER"}
+        outcomes = [agreed, DesignAgreementError("No maintainer wrote it"), GitHubError("GitHub returned HTTP 502")]
+        with patch.object(cli.GitHubClient, "design_agreement", side_effect=outcomes) as check:
+            for status, code in (("design_agreed", 0), ("design_not_agreed", 1), ("error", 2)):
+                with self.subTest(status=status):
+                    returned, result = self.invoke("pr-design", "owner/project", "--issue", 7,
+                                                   "--agreement", url, "--author", "publisher")
+                    self.assertEqual((returned, result["status"]), (code, status))
+        check.assert_called_with("owner/project", 7, url, "publisher")
+        self.assertEqual(result["next_command"], "Retry the design check before opening a feature pull request.")
         self.assertFalse(self.config.exists())
 
     def test_pr_limit_since_normalizes_dates_and_timestamps_and_reports_the_window(self):

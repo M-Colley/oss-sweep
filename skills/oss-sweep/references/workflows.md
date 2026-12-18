@@ -126,7 +126,7 @@ python LAUNCHER --json gate prepare TASK --checkout PROJECT --head HEAD_SHA
 python LAUNCHER --json gate check TASK --checkout PROJECT --head HEAD_SHA --review REVIEW_JSON --evidence EVIDENCE_JSON
 ```
 
-Copy the exported forms before editing. Verify the actual baseline failure, passing head regression, passing suite and artifact for both Linux and Windows. Preserve exact commands, environments and exit codes. Resolve reviewer objections before advancing. Refresh both forms and review after any head change.
+Copy the exported forms before editing. Set `change_type` to `fix` or `feature`. A feature needs `design_agreement`, the URL of the issue or issue comment where a maintainer agreed on the design. The gate rejects `fix` for an issue with a feature, enhancement, proposal, suggestion or wishlist label and verifies a feature's agreement on GitHub with the coordinator's token. Verify the actual baseline failure, passing head regression, passing suite and artifact for both Linux and Windows. Preserve exact commands, environments and exit codes. Resolve reviewer objections before advancing. Refresh both forms and review after any head change.
 
 On the coordinator, record real maintainer consent with `gate enroll URL --limit 1 --consent REFERENCE`. Use `gate reserve` with the same arguments as `gate check` plus `--external-count N`. Count today's external campaign PRs, including drafts, for that project. The maximum is ten per UTC day. Reserve once, reconcile any prior slot and follow the authorized publication workflow. Use `gate pause URL` to block new slots. These commands leave upstream projects unchanged.
 
