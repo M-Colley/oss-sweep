@@ -619,7 +619,9 @@ def render(data: dict) -> str:
                     line += " into " + _text(item["base_branch"]) + " on " + _text(item["merged_at"][:10])
                 if item.get("source") == "comment":
                     line += " (issue comment)"
-                if item.get("source") == "title":
+                elif item.get("source") == "commit":
+                    line += " (commit mentioned by the issue)"
+                elif item.get("source") == "title":
                     line += " (title mention)"
                 elif item.get("source") == "cross_repository":
                     line += " (different repository)"
