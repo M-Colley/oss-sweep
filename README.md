@@ -225,6 +225,8 @@ Repeated `--prepare` batches skip previously prepared issues, advancing to later
 
 Preparation failures are recorded separately and skipped in later batches, so one unresolved failure cannot keep other issues out of the batch. Retry deliberately with `issues OWNER/REPO --issue N --prepare --refresh`, replacing `N` with the affected issue number. The same refresh flag regenerates previously prepared work; older queued snapshots remain unchanged.
 
+Issue link screening reports GitHub pull request creation restrictions for repositories with matching issues. These notices appear alongside issue coverage and in each repository's `publication_hints` JSON field when applicable.
+
 `--max-tasks` defaults to 20 across the entire invocation. It bounds preparation attempts, including open PR checks when `--skip-linked-prs` is set. `--enqueue` implies preparation; previously queued work is not automatically replayed. `--out PATH` selects the scan manifest, with coverage and prepared task paths. `--dry-run` saves no manifest/task files and updates neither issue catalog nor queue, while still allowing evidence reads.
 
 Issue lists include questions, feature requests, blocked work and reports already addressed elsewhere. Related PRs and upstream dependencies still need host-agent triage; the CLI does not verify all PRs automatically. If context or evidence is insufficient, return an empty diff and explain the gap. The CLI does not apply fixes, execute project tests or post PRs. When requested, the host agent can implement a focused fix in an authorized checkout and run actual project checks before preparing a contribution.

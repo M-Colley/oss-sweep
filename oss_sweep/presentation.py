@@ -566,6 +566,10 @@ def render(data: dict) -> str:
             lines.append(_text(scan.get("repository")) + f": {_number(scan.get('returned', 0))} issue(s); " +
                          ("page range exhausted." if scan.get("complete") else "coverage is partial or cached."))
             lines.append("  Coverage: " + _text(scan.get("coverage", ""), 1000))
+            for hint in scan.get("publication_hints", []):
+                lines.append("  " + _text(hint))
+            if scan.get("publication_hint_error"):
+                lines.append("  Could not check PR creation settings. " + _text(scan["publication_hint_error"]))
             if data.get("link_screened"):
                 lines.append(f"  No confirmed open PR claim for {len(scan.get('issues', []))} issue(s).")
             for issue in scan.get("issues", [])[:5]:

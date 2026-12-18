@@ -23,7 +23,7 @@ from .github import (DesignAgreementError, GitHubClient, GitHubError, GitHubRate
                      validate_base_branch)
 from . import providers
 from .proposals import check_diff, parse_proposal
-from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, task_id, validate_task
+from .tasks import KINDS, build_prompt, campaign_hints, prepare_task, publication_hints, task_id, validate_task
 from .queue import TaskQueue
 from .worker import run_worker, validate_options
 from .diagnostics import diagnose
@@ -624,6 +624,16 @@ def _issue_campaign(args, config, state, *, using_default_limits=False):
             if scan.get("rate_limited"):
                 rate_limited = True
                 break
+            if args.skip_linked_prs and records:
+                try:
+                    hints = publication_hints(client._active_public_repo(repository))
+                except GitHubRateLimitError:
+                    raise
+                except GitHubError as error:
+                    scan["publication_hint_error"] = str(error)
+                else:
+                    if hints:
+                        scan["publication_hints"] = hints
             if not (prepare_tasks or screen_only):
                 continue
             source = IssueSource(client, repository, base_branch=args.base_branch) if prepare_tasks else None
