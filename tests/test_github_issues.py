@@ -160,15 +160,24 @@ class GitHubIssuesTests(unittest.TestCase):
             self.assertEqual(client.linked_work_pull_requests(REPOSITORY, 7),
                              (f"https://github.com/{REPOSITORY}/pull/19", None))
 
-    def test_reporters_plain_issue_description_link_is_advisory(self):
+    def test_open_and_merged_issue_description_links_are_advisory(self):
         client = GitHubClient()
-        body = f"<p>On {pull_reference(12)}, the original error still occurs with the feature disabled.</p>"
-        with patch.object(client, "_request_json", return_value=pull_request_link_response(body=body, reporter="Writer")):
-            with patch.object(client, "get", return_value=pull_response(12, "writer")) as get:
-                self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
-                    {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/12"},
-                ]))
-            get.assert_called_once_with(f"/repos/{REPOSITORY}/pulls/12")
+        body = f"<p>Compare {pull_reference(12)} and {pull_reference(13)}.</p>"
+        merged = pull_response(13, "another-author", state="closed")
+        merged["base"] = {**merged["base"], "ref": "develop"}
+        merged.update(merged=True, merged_at=STAMP)
+        for reporter in ("Writer", None):
+            with self.subTest(reporter=reporter):
+                response = pull_request_link_response(body=body, reporter=reporter)
+                with patch.object(client, "_request_json", return_value=response):
+                    with patch.object(client, "get", side_effect=[pull_response(12, "another-author"), merged]) as get:
+                        self.assertEqual(client.issue_pull_request_links(REPOSITORY, 7), (None, None, [
+                            {"state": "OPEN", "url": f"https://github.com/{REPOSITORY}/pull/12"},
+                            {"state": "MERGED", "url": f"https://github.com/{REPOSITORY}/pull/13",
+                             "base_branch": "develop", "merged_at": STAMP},
+                        ]))
+                    self.assertEqual([call.args[0] for call in get.call_args_list],
+                                     [f"/repos/{REPOSITORY}/pulls/12", f"/repos/{REPOSITORY}/pulls/13"])
 
     def test_matching_author_comment_claim_overrides_a_description_reference(self):
         client = GitHubClient()

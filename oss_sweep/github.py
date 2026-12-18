@@ -81,7 +81,6 @@ query($owner: String!, $name: String!, $number: Int!, $limit: Int!, $after: Stri
     issue(number: $number) {
       url
       bodyHTML
-      author { login }
       comments(last: $commentLimit) @include(if: $readComments) {
         nodes { author { login } bodyHTML isMinimized }
       }
@@ -882,18 +881,14 @@ class GitHubClient:
         links = _IssuePullRequests(repo)
         links.feed(issue["bodyHTML"])
         links.close()
-        reporter = (issue["author"] or {}).get("login")
         for number, proposed in links.references.items():
-            if not proposed and not reporter:
-                continue
             checked[number] = self._issue_reference_pull_request(repo, number)
-            pr, author = checked[number]
-            if not pr or pr["state"] != "OPEN":
+            pr, _ = checked[number]
+            if pr is None:
                 continue
-            if proposed:
+            if proposed and pr["state"] == "OPEN":
                 return pr["url"]
-            if reporter.casefold() == author:
-                references.setdefault(pr["url"].casefold(), pr)
+            references.setdefault(pr["url"].casefold(), pr)
         for number, commenter in self._issue_comment_claims(repo, issue["comments"]["nodes"], comment_references):
             if number not in checked:
                 if len(checked) >= MAX_ISSUE_PR_LOOKUPS:
