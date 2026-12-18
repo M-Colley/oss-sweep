@@ -809,6 +809,54 @@ class GitHubClient:
             raise DesignAgreementError("The account that opens the pull request cannot agree on its own design")
         return {"url": url, "author": login, "association": association}
 
+    def search_pull_requests(self, repo: str, phrase: str, *, limit=20, page=1) -> dict:
+        """Find indexed public PRs that mention an explicit phrase in their title or body."""
+        validate_repo(repo)
+        _integer(limit, "Pull requests per page", 1, 50)
+        _integer(page, "Search page", 1, (1000 + limit - 1) // limit)
+        phrase, shortened = _issue_text(phrase, "search phrase", 180)
+        if shortened or not phrase.strip() or '"' in phrase or "\\" in phrase:
+            raise ValueError("Use a search phrase with 1 to 180 characters and no double quotes or backslashes")
+        phrase = phrase.strip()
+        self._active_public_repo(repo)
+        data, link = self.get_with_link("/search/issues", {
+            "q": f'repo:{repo} is:pr in:title,body "{phrase}"', "per_page": limit, "page": page,
+        })
+        if not isinstance(data, dict):
+            raise GitHubError("Malformed GitHub pull request search response")
+        total, incomplete, items = data.get("total_count"), data.get("incomplete_results"), data.get("items")
+        if type(total) is not int or total < 0 or type(incomplete) is not bool:
+            raise GitHubError("Malformed GitHub pull request search counts")
+        if not isinstance(items, list) or len(items) > limit:
+            raise GitHubError("Malformed or oversized GitHub pull request search page")
+
+        matches = {}
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("pull_request"), dict):
+                raise GitHubError("Expected a pull request in GitHub search results")
+            number = _integer(item.get("number"), "Pull request number", 1)
+            url = f"https://github.com/{repo}/pull/{number}"
+            html_url, state = item.get("html_url"), item.get("state")
+            merged_at = item["pull_request"].get("merged_at")
+            if (not isinstance(html_url, str) or html_url.casefold() != url.casefold()
+                    or state not in ("open", "closed") or number in matches
+                    or (merged_at is not None and state != "closed")):
+                raise GitHubError("GitHub returned an invalid or repeated pull request")
+            title, title_truncated = _issue_text(item.get("title"), "pull request title", 256)
+            matches[number] = {
+                "number": number, "title": title, "title_truncated": title_truncated,
+                "url": html_url, "state": "merged" if merged_at is not None else state,
+                "merged_at": None if merged_at is None else _issue_date(merged_at),
+            }
+        more = _has_next_link(link) or total > (page - 1) * limit + len(matches)
+        return {
+            "status": "pr_search_checked", "repository": repo, "phrase": phrase, "pull_requests": list(matches.values()),
+            "page": page, "next_page": page + 1 if more and page * limit < 1000 else None,
+            "total_matches": total, "incomplete_results": incomplete,
+            "complete": page == 1 and not incomplete and not more and total == len(matches),
+            "coverage": "GitHub indexes PR titles and descriptions, and its results can lag changes. Inspect each candidate before treating it as an existing fix.",
+        }
+
     def open_linked_pull_request(self, repo: str, number: int) -> str | None:
         """Return an open closing PR or a verified same-repository work reference."""
         open_pr, _ = self.linked_work_pull_requests(repo, number)

@@ -233,6 +233,14 @@ Issue link screening reports GitHub pull request creation restrictions for repos
 
 Issue lists include questions, feature requests, blocked work and reports already addressed elsewhere. Related PRs and upstream dependencies still need host-agent triage; the CLI does not verify all PRs automatically. If context or evidence is insufficient, return an empty diff and explain the gap. The CLI does not apply fixes, execute project tests or post PRs. When requested, the host agent can implement a focused fix in an authorized checkout and run actual project checks before preparing a contribution.
 
+Search PR titles and descriptions for a distinctive phrase or code identifier when the issue has no explicit PR link:
+
+```powershell
+python -m oss_sweep --json pr-search OWNER/REPO "identifier_from_the_issue"
+```
+
+The search includes open, merged and closed PRs. It reads one page of up to 20 matches by default. Use the reported next page with the same limit to continue. GitHub can lag recent updates and caps indexed results at 1,000. Open the relevant PRs to verify whether their changes address the issue.
+
 ## Read feedback on previous pull requests
 
 Before starting work in a repository, review conversation comments, submitted reviews, and inline review comments on pull requests from the contributing account.
