@@ -9,6 +9,7 @@ _PAGE_SIZE = 50
 _SEARCH_CAP = 1000
 _BODY_LIMIT = 1500
 _REQUEST_LIMIT = 50
+_RESULT_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\[bot\])?")
 _SOURCES = (
     ("conversation", "issues/{number}/comments", "issuecomment-"),
     ("reviews", "pulls/{number}/reviews", "pullrequestreview-"),
@@ -77,7 +78,7 @@ def _read_feedback(fetch, repository, pr, source, endpoint, anchor, max_pages):
     return result
 
 
-def _pull_request_metadata(item, repo, author, merged_at):
+def _pull_request_metadata(item, repo, merged_at):
     if not isinstance(item, dict):
         raise GitHubError("Malformed GitHub pull request")
     try:
@@ -87,15 +88,15 @@ def _pull_request_metadata(item, repo, author, merged_at):
     url = f"https://github.com/{repo}/pull/{number}"
     user = item.get("user")
     login = user.get("login") if isinstance(user, dict) else None
-    if not isinstance(login, str) or login.casefold() != author.casefold():
-        raise GitHubError("GitHub pull request does not match the requested author")
+    if not isinstance(login, str) or not _RESULT_LOGIN.fullmatch(login):
+        raise GitHubError("Malformed GitHub pull request author")
     html_url = item.get("html_url")
     if (not isinstance(html_url, str) or html_url.casefold() != url.casefold()
             or item.get("state") not in ("open", "closed")):
         raise GitHubError("Malformed GitHub pull request")
     title, truncated = _issue_text(item.get("title"), "pull request title", 256)
     return {"number": number, "url": url, "title": title, "title_truncated": truncated,
-            "state": item["state"], "merged": merged_at is not None}
+            "state": item["state"], "merged": merged_at is not None}, login
 
 
 def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pages=2, numbers=()):
@@ -112,9 +113,10 @@ def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pag
         raise ValueError("--page only applies to author search")
     requests = 0
     stop_reason = None
+    requested_login = author.casefold()
     selection = {"numbers": numbers, "errors": []}
     search = {"page": page, "next_page": None, "total_matches": None, "incomplete_results": None,
-              "cap": _SEARCH_CAP, "complete": False,
+              "cap": _SEARCH_CAP, "complete": False, "skipped_author_matches": [],
               "coverage": "GitHub's search index can lag updates. Search pages may change between reads."}
     prs = []
 
@@ -169,7 +171,9 @@ def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pag
                     raise GitHubError(stop_reason)
                 item, _ = fetch(f"/repos/{repo}/pulls/{number}", None)
                 merged_at = item.get("merged_at") if isinstance(item, dict) else None
-                pr = _pull_request_metadata(item, repo, author, merged_at)
+                pr, login = _pull_request_metadata(item, repo, merged_at)
+                if login.casefold() != requested_login:
+                    raise GitHubError("GitHub pull request does not match the requested author")
                 if pr["number"] != number:
                     raise GitHubError("GitHub returned a different pull request number")
             except GitHubError as failure:
@@ -201,9 +205,12 @@ def read_pull_request_feedback(client, repo, author, *, limit=5, page=1, max_pag
     for match in matches:
         if not isinstance(match, dict) or not isinstance(match.get("pull_request"), dict):
             raise GitHubError("Expected a pull request in GitHub search results")
-        pr = _pull_request_metadata(match, repo, author, match["pull_request"].get("merged_at"))
+        pr, login = _pull_request_metadata(match, repo, match["pull_request"].get("merged_at"))
         if pr["number"] in seen:
             raise GitHubError("Repeated GitHub pull request search item")
         seen.add(pr["number"])
+        if login.casefold() != requested_login:
+            search["skipped_author_matches"].append({"number": pr["number"], "url": pr["url"], "author": login})
+            continue
         append_feedback(pr)
     return result()
