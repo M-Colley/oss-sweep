@@ -595,6 +595,10 @@ class GitHubClient:
         except HTTPError as error:
             response_headers = error.headers or {}
             error.close()
+            if error.code == 301 and request_data is None and path.startswith("/repos/") and path.count("/") == 3:
+                raise GitHubError(
+                    "GitHub redirected the repository lookup. Use the repository's current owner/name on GitHub and try again."
+                ) from None
             message = f"GitHub returned HTTP {error.code}{_retry_hint(response_headers)}; no retry was made"
             if error.code == 429 or (
                 error.code == 403
