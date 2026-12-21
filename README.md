@@ -158,6 +158,31 @@ python -m oss_sweep discover --starred-by USER --limit 100 --group starred
 
 Starred discovery lists active public repositories in reverse order of when the user starred them and skips forks. When a limit stops the listing, resume with the reported `--start-page` and `--start-offset` for the same user. Star changes can shift those positions between runs. Saving adds memberships to the group. Use a separate `--repos-file` or save to `--out` for additional batches once a registry reaches its 1,000-repository capacity. Check licenses, contribution policies and any maintainer opt-outs before selecting issues.
 
+### Check new stars every week
+
+`--new` lists only the repositories starred since the previous `--new` check for that user and state directory. The first check covers the last seven days. Saving into a group gives a work list for the issue inventory.
+
+```powershell
+python -m oss_sweep discover --starred-by USER --new --limit 100 --group new-stars
+python -m oss_sweep issues --group new-stars --skip-assigned --skip-linked-prs
+```
+
+Each check records its position in `stars.sqlite3` under the state directory after the group and `--out` file hold the batch. The next check starts there, so a skipped week leaves no gap. Beyond `--limit`, the oldest new stars come first and the next check continues with the rest. Use `--since YYYY-MM-DD` for a one-off window that leaves the position unchanged. After triage, `repos remove OWNER/REPO --group new-stars` keeps the group within the inventory's `--repo-limit`.
+
+This task runs the check every Monday at 09:00 while you are signed in, and on the next sign-in after a missed run. Run it from the directory that holds your configuration.
+
+```powershell
+$identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$pythonw = Join-Path (Split-Path (Get-Command python.exe).Source) 'pythonw.exe'
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At 9am
+$principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew
+$action = New-ScheduledTaskAction -Execute $pythonw -Argument '-m oss_sweep discover --starred-by USER --new --limit 100 --group new-stars' -WorkingDirectory (Get-Location).Path
+Register-ScheduledTask -TaskName 'OSS Sweep new stars' -Action $action -Trigger $trigger -Settings $settings -Principal $principal
+```
+
+On Linux, adapt the [systemd example](RECOVERY.md#linux-systemd-user-timer) with this `ExecStart` command, `OnCalendar=weekly` and `Persistent=true`.
+
 ## Check a pull request limit
 
 ```powershell
