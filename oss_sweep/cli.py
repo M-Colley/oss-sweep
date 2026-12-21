@@ -2,7 +2,7 @@
 
 import argparse
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, localcontext
 import hashlib
 import json
@@ -32,6 +32,7 @@ from .diagnostics import diagnose
 from .presentation import render
 from .pr_feedback import read_pull_request_feedback
 from .repositories import RepositoryStore
+from .stars import StarCheckpoint
 from .fleet import CachedSource, partition
 from .supervisor import add_supervisor_parser, supervisor_command
 from .alerts import AlertStore, monitor_pull_requests
@@ -45,6 +46,7 @@ _MAX_INT = 2**63 - 1
 _JSON_OUTPUT = ContextVar("oss_sweep_json_output", default=False)
 _UPGRADE_COMMANDS = ("upgrade-libs", "upgrade-deps")
 _MAX_EXPLICIT_ISSUES = 100
+_NEW_STAR_DAYS = 7
 
 
 def _emit(value, stream=None):
@@ -79,6 +81,13 @@ def _atomic_write(path, text, overwrite=True):
     finally:
         Path(temporary).unlink(missing_ok=True)
     return path
+
+
+def _utc_since(value):
+    """Write a --since date or UTC offset in GitHub's timestamp form; callers validate it."""
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return value + "T00:00:00Z"
+    return value[:-6] + "Z" if value.endswith("+00:00") else value
 
 
 def _write_json(path, value):
@@ -1185,6 +1194,10 @@ def _parser():
     discover.add_argument("--limit", type=int, default=30)
     discover.add_argument("--start-page", type=int, default=1, help="First GitHub page for --starred-by")
     discover.add_argument("--start-offset", type=int, default=0, help="Number of raw entries to skip on the first starred page")
+    star_window = discover.add_mutually_exclusive_group()
+    star_window.add_argument("--new", action="store_true",
+                             help=f"With --starred-by: stars added since the previous --new check (first: {_NEW_STAR_DAYS} days)")
+    star_window.add_argument("--since", help="With --starred-by: stars added since this UTC date or timestamp")
     discover.add_argument("--out", type=Path)
     discover.add_argument("--save", action="store_true", help="Save candidates to your repository list")
     discover.add_argument("--group", help="Save candidates in this named group")
@@ -1369,11 +1382,7 @@ def main(argv=None, *, managed_launcher=None):
                     raise ValueError("The UTC date changed during the limit check. Run it again.")
                 window = {"utc_date": today.isoformat()}
             else:
-                since = args.since
-                if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", since):
-                    since += "T00:00:00Z"
-                elif since.endswith("+00:00"):
-                    since = since[:-6] + "Z"
+                since = _utc_since(args.since)
                 through = now.isoformat(timespec="seconds").replace("+00:00", "Z")
                 opened = client.count_pull_requests_since(args.repo, args.author, since, through)
                 window = {"since": since, "through": through}
@@ -1393,18 +1402,34 @@ def main(argv=None, *, managed_launcher=None):
             return 0
         if args.command == "discover":
             client = GitHubClient()
-            if args.starred_by is not None:
-                found = client.starred(args.starred_by, args.limit, start_page=args.start_page, start_offset=args.start_offset)
-            else:
-                if args.start_page != 1 or args.start_offset:
-                    raise ValueError("--start-page and --start-offset require --starred-by")
+            checkpoints = None
+            windowed = args.new or args.since is not None
+            if args.starred_by is None:
+                if args.start_page != 1 or args.start_offset or windowed:
+                    raise ValueError("--start-page, --start-offset, --new and --since require --starred-by")
                 found = client.discover(args.query, args.limit)
+            elif not windowed:
+                found = client.starred(args.starred_by, args.limit, start_page=args.start_page, start_offset=args.start_offset)
+            elif args.start_page != 1 or args.start_offset:
+                raise ValueError("--new and --since start at the newest star; omit --start-page and --start-offset")
+            elif args.since is not None:
+                found = client.starred_since(args.starred_by, _utc_since(args.since), limit=args.limit)
+            else:
+                checkpoints = StarCheckpoint(state)
+                previous = checkpoints.load(args.starred_by)
+                start = datetime.now(timezone.utc) - timedelta(days=_NEW_STAR_DAYS)
+                window = previous or {"start": _utc_since(start.isoformat(timespec="seconds")), "seen": []}
+                found = client.starred_since(args.starred_by, window["start"], seen=window["seen"], limit=args.limit)
             if args.save or args.group is not None:
                 store = _repo_store(args)
                 saved = store.add([item["repository"] for item in found["repositories"]], args.group or "default")
                 found.update(saved_group=saved["group"], saved_count=len(saved["added"]), registry=str(store.path))
             if args.out:
                 found["output"] = str(_write_json(args.out, found))
+            if checkpoints is not None:
+                # Advance only after the group and output hold this batch.
+                found["checkpoint"] = {"path": str(checkpoints.path), "first_check": previous is None,
+                                       "saved": checkpoints.advance(args.starred_by, previous, found["next_window"])}
             _emit(found)
             return 0
         if args.command == "pr-feedback":

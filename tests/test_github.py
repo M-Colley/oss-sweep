@@ -24,6 +24,10 @@ def repository(name, **overrides):
     return result
 
 
+def star(name, starred_at, **overrides):
+    return {"starred_at": starred_at, "repo": repository(name, **overrides)}
+
+
 def pull(number, author, created_at, **metadata):
     return {"number": number, "user": {"login": author}, "created_at": created_at, **metadata}
 
@@ -241,6 +245,58 @@ class GitHubTests(unittest.TestCase):
         resumed = client.starred("octocat", limit=1, start_page=1, start_offset=1)
         self.assertEqual([item["repository"] for item in resumed["repositories"]], ["owner/two"])
         self.assertTrue(resumed["complete"])
+
+    def test_starred_since_returns_new_stars_oldest_first_until_the_window_start(self):
+        client = GitHubClient()
+        client.get_list = Mock(return_value=[
+            star("newest", "2026-12-20T10:00:00Z"), star("fork", "2026-12-19T10:00:00Z", fork=True),
+            star("tie-new", "2026-12-14T09:00:00Z"), star("tie-seen", "2026-12-14T09:00:00Z"),
+            star("old", "2026-12-13T08:00:00Z"), star("older", "2026-12-01T08:00:00Z"),
+        ])
+
+        result = client.starred_since("M-Colley", "2026-12-14T09:00:00Z", seen=["Owner/Tie-Seen"])
+
+        self.assertEqual([(item["repository"], item["starred_at"]) for item in result["repositories"]],
+                         [("owner/tie-new", "2026-12-14T09:00:00Z"), ("owner/newest", "2026-12-20T10:00:00Z")])
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["scanned_results"], 4)
+        self.assertEqual(result["next_window"], {"start": "2026-12-20T10:00:00Z", "seen": ["owner/newest"]})
+        client.get_list.assert_called_once_with(
+            "/users/M-Colley/starred", {"sort": "created", "direction": "desc", "per_page": 100, "page": 1},
+            accept="application/vnd.github.star+json")
+
+    def test_starred_since_continues_after_a_limit_inside_one_second(self):
+        client = GitHubClient()
+        client.get_list = Mock(return_value=[star("c", "2026-12-20T10:00:00Z"), star("b", "2026-12-18T10:00:00Z"),
+                                             star("a", "2026-12-18T10:00:00Z")])
+
+        first = client.starred_since("octocat", "2026-12-14T00:00:00Z", limit=1)
+        later = client.starred_since("octocat", limit=5, **first["next_window"])
+
+        self.assertEqual([item["repository"] for item in first["repositories"]], ["owner/a"])
+        self.assertEqual((first["remaining"], first["complete"]), (2, False))
+        self.assertEqual(first["next_window"], {"start": "2026-12-18T10:00:00Z", "seen": ["owner/a"]})
+        self.assertEqual([item["repository"] for item in later["repositories"]], ["owner/b", "owner/c"])
+        self.assertEqual(later["next_window"], {"start": "2026-12-20T10:00:00Z", "seen": ["owner/c"]})
+
+    def test_starred_since_rejects_bad_input_reordered_listings_and_oversized_windows(self):
+        client = GitHubClient()
+        client.get_list = Mock()
+        for login, start in (("../user", "2026-12-14T00:00:00Z"), ("octocat", "2026-12-14"),
+                             ("octocat", "2026-02-30T00:00:00Z")):
+            with self.subTest(login=login, start=start), self.assertRaises(ValueError):
+                client.starred_since(login, start)
+        client.get_list.assert_not_called()
+
+        client.get_list.return_value = [star("a", "2026-12-15T00:00:00Z"), star("b", "2026-12-16T00:00:00Z")]
+        with self.assertRaisesRegex(GitHubError, "changed during pagination"):
+            client.starred_since("octocat", "2026-12-14T00:00:00Z")
+
+        client.get_list.reset_mock()
+        client.get_list.return_value = [star("same", "2026-12-20T00:00:00Z")] * 100
+        with self.assertRaisesRegex(ValueError, "More than 2000 stars"):
+            client.starred_since("octocat", "2026-12-14T00:00:00Z")
+        self.assertEqual(client.get_list.call_count, 20)
 
     def test_snapshot_resolves_branch_once_then_uses_immutable_tree_sha(self):
         client = GitHubClient()

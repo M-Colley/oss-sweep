@@ -662,12 +662,14 @@ def render(data: dict) -> str:
         if data.get("query"):
             lines.append("Query: " + _text(data["query"]))
         if data.get("starred_by"):
-            lines.append("Starred by " + _text(data["starred_by"]) + ".")
+            lines.append("Starred by " + _text(data["starred_by"]) +
+                         (" since " + _text(data["window_start"]) if data.get("window_start") else "") + ".")
         for index, repo in enumerate(repos[:_LIST_LIMIT], 1):
             if not isinstance(repo, dict):
                 continue
             name = repo.get("repository") or repo.get("full_name") or repo.get("name")
-            lines.append(f"{index}. {_text(name)} | {_text(repo.get('language') or 'language unknown')} | {_number(repo.get('stars', 0))} stars")
+            starred = " | starred " + _text(repo["starred_at"])[:10] if repo.get("starred_at") else ""
+            lines.append(f"{index}. {_text(name)} | {_text(repo.get('language') or 'language unknown')} | {_number(repo.get('stars', 0))} stars{starred}")
             if repo.get("description"):
                 lines.append("   " + _text(repo["description"], 80))
         if len(repos) > _LIST_LIMIT:
@@ -681,6 +683,13 @@ def render(data: dict) -> str:
         if data.get("saved_group") is not None:
             lines.append("Saved " + _number(data.get("saved_count", 0)) + " repository candidate(s) to group " + _text(data["saved_group"], 100) + ".")
         lines += _path(data, "output", "Saved results")
+        checkpoint = data.get("checkpoint")
+        if data.get("remaining"):
+            lines.append(_number(data["remaining"]) + " later star(s) remain. " +
+                         ("Repeat the command to continue." if checkpoint else "Raise --limit to include them."))
+        if isinstance(checkpoint, dict):
+            lines.append("The next --new check starts after these stars." if checkpoint.get("saved") else
+                         "Another check changed the checkpoint first; this run did not move it.")
     elif all(key in data for key in ("caps", "used", "reserved", "remaining")):
         lines = _budget(data)
     elif "checks" in data:

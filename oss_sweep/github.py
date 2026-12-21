@@ -16,6 +16,7 @@ ISSUE_PAGE_SIZE = 100
 MAX_ISSUE_PAGES = 100
 REPOSITORY_PAGE_SIZE = 100
 MAX_STARRED_PAGES = 20
+STAR_MEDIA_TYPE = "application/vnd.github.star+json"
 PULL_REQUEST_PAGE_SIZE = 50
 MAX_PULL_REQUEST_PAGES = 20
 MAINTAINER_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
@@ -563,13 +564,14 @@ class GitHubClient:
     def __init__(self):
         self._opener = build_opener(_NoRedirect())
 
-    def _request_json(self, path: str, params: dict | None = None, *, payload: dict | None = None, with_link=False):
+    def _request_json(self, path: str, params: dict | None = None, *, payload: dict | None = None, with_link=False,
+                      accept="application/vnd.github+json"):
         if not isinstance(path, str) or not path.startswith("/") or "?" in path or "#" in path:
             raise ValueError("Invalid API path")
         url = "https://api.github.com" + path
         if params:
             url += "?" + urlencode(params)
-        headers = {"Accept": "application/vnd.github+json", "User-Agent": "oss-sweep/0.1",
+        headers = {"Accept": accept, "User-Agent": "oss-sweep/0.1",
                    "X-GitHub-Api-Version": "2022-11-28"}
         token_name = "GITHUB_TOKEN"
         token = os.environ.get(token_name)
@@ -641,9 +643,9 @@ class GitHubClient:
             raise GitHubError("Expected a GitHub JSON object")
         return result
 
-    def get_list(self, path: str, params: dict | None = None) -> list:
+    def get_list(self, path: str, params: dict | None = None, *, accept="application/vnd.github+json") -> list:
         """Read a REST array without changing get()'s object-only contract."""
-        result = self._request_json(path, params)
+        result = self._request_json(path, params, accept=accept)
         if not isinstance(result, list):
             raise GitHubError("Expected a GitHub JSON array")
         return result
@@ -1316,6 +1318,64 @@ class GitHubClient:
         return {"starred_by": login, "returned": len(results), "repositories": results,
                 "pages_requested": page - start_page + 1, "scanned_results": scanned,
                 "complete": next_cursor is None, "next_cursor": next_cursor, "coverage": coverage}
+
+    def starred_since(self, login: str, start: str, *, seen=(), limit=30) -> dict:
+        """List active public non-forks starred at or after ``start``, oldest first.
+
+        ``seen`` names repositories already reported at exactly ``start``. GitHub
+        records star times to the second, so several stars can share one time.
+        """
+        if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", login):
+            raise ValueError("Starred repositories require a GitHub username")
+        try:
+            _issue_date(start)
+        except GitHubError:
+            raise ValueError("--since must be a UTC date (YYYY-MM-DD) or timestamp (YYYY-MM-DDTHH:MM:SSZ)") from None
+        _integer(limit, "Starred repository limit", 1, 1000)
+        seen = {name.casefold() for name in seen}
+        found, scanned, previous, reached = {}, 0, None, False
+        for page in range(1, MAX_STARRED_PAGES + 1):
+            items = self.get_list(f"/users/{login}/starred", {
+                "sort": "created", "direction": "desc", "per_page": REPOSITORY_PAGE_SIZE, "page": page,
+            }, accept=STAR_MEDIA_TYPE)
+            if len(items) > REPOSITORY_PAGE_SIZE:
+                raise GitHubError("Oversized starred repositories page")
+            for item in items:
+                repo = item.get("repo") if isinstance(item, dict) else None
+                if not isinstance(repo, dict) or any(type(repo.get(flag)) is not bool
+                                                     for flag in ("private", "archived", "fork")):
+                    raise GitHubError("Malformed starred repository entry")
+                starred_at = _issue_date(item.get("starred_at"), "star timestamp")
+                if previous is not None and starred_at > previous:
+                    raise GitHubError("Star listing changed during pagination. Run the check again.")
+                previous = starred_at
+                if starred_at < start:
+                    reached = True
+                    break
+                scanned += 1
+                candidate = _repository_candidate(repo)
+                key = candidate["repository"].casefold() if candidate else None
+                if candidate and not (starred_at == start and key in seen):
+                    found.setdefault(key, {**candidate, "starred_at": starred_at})
+            if reached or len(items) < REPOSITORY_PAGE_SIZE:
+                break
+        else:
+            raise ValueError(f"More than {MAX_STARRED_PAGES * REPOSITORY_PAGE_SIZE} stars fall in this window. "
+                             "Choose a later --since or page through discover --starred-by.")
+        new = list(found.values())[::-1]
+        selected = new[:limit]
+        through = selected[-1]["starred_at"] if selected else start
+        covered = {item["repository"].casefold() for item in selected if item["starred_at"] == through}
+        if through == start:
+            covered |= seen
+        coverage = ("Visible public stars from the window start, oldest first. Private, archived, disabled and "
+                    "forked entries are excluded.")
+        if len(new) > limit:
+            coverage += " Stopped at the result limit."
+        return {"starred_by": login, "window_start": start, "returned": len(selected), "repositories": selected,
+                "remaining": len(new) - len(selected), "complete": len(new) <= limit, "pages_requested": page,
+                "scanned_results": scanned, "next_window": {"start": through, "seen": sorted(covered)},
+                "coverage": coverage}
 
     def snapshot(self, repo: str, *, base_branch: str | None = None) -> tuple[dict, str, dict]:
         validate_repo(repo)

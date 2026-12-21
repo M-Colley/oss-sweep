@@ -1,6 +1,7 @@
 """Repository selection and campaign CLI integration without accounts or inference."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -193,6 +194,52 @@ class RepoCampaignCLIIntegrationTests(unittest.TestCase):
         self.github.discover.assert_not_called()
         _, groups = self.invoke("repos", "list")
         self.assertEqual(groups["groups"]["stars"], ["owner/starred"])
+
+    def test_new_star_checks_continue_from_the_checkpoint_saved_after_the_group(self):
+        window = {"start": "2026-12-20T10:00:00Z", "seen": ["owner/new"]}
+        batch = {"starred_by": "M-Colley", "window_start": "2026-12-14T12:30:15Z", "returned": 1, "remaining": 0,
+                 "repositories": [{"repository": "owner/new", "starred_at": window["start"]}],
+                 "complete": True, "next_window": window}
+        self.github.starred_since = Mock(side_effect=[batch, {**batch, "returned": 0, "repositories": []}, batch])
+
+        with patch.object(cli, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 21, 12, 30, 15, 900000, tzinfo=timezone.utc)
+            code, first = self.invoke("discover", "--starred-by", "M-Colley", "--new", "--group", "new-stars")
+        self.assertEqual(code, 0, first)
+        self.github.starred_since.assert_called_once_with("M-Colley", "2026-12-14T12:30:15Z", seen=[], limit=30)
+        self.assertEqual((first["saved_count"], first["checkpoint"]["first_check"], first["checkpoint"]["saved"]),
+                         (1, True, True))
+        _, groups = self.invoke("repos", "list")
+        self.assertEqual(groups["groups"]["new-stars"], ["owner/new"])
+
+        code, later = self.invoke("discover", "--starred-by", "m-colley", "--new", "--limit", "100")
+        self.assertEqual(code, 0, later)
+        self.github.starred_since.assert_called_with("m-colley", window["start"], seen=window["seen"], limit=100)
+        self.assertFalse(later["checkpoint"]["first_check"])
+
+        code, readable = self.invoke("discover", "--starred-by", "M-Colley", "--new", human=True)
+        self.assertEqual(code, 0, readable)
+        self.assertIn("owner/new | language unknown | 0 stars | starred 2026-12-20", readable)
+        self.assertIn("The next --new check starts after these stars.", readable)
+
+    def test_since_window_leaves_the_checkpoint_alone_and_star_options_need_starred_by(self):
+        self.github.starred_since = Mock(return_value={"starred_by": "M-Colley", "repositories": [], "remaining": 0,
+                                                       "next_window": {"start": "2026-12-01T00:00:00Z", "seen": []}})
+        code, result = self.invoke("discover", "--starred-by", "M-Colley", "--since", "2026-12-01")
+        self.assertEqual(code, 0, result)
+        self.github.starred_since.assert_called_once_with("M-Colley", "2026-12-01T00:00:00Z", limit=30)
+        self.assertNotIn("checkpoint", result)
+        self.assertFalse((self.state / "stars.sqlite3").exists())
+
+        for arguments in (("--query", "python", "--new"), ("--query", "python", "--since", "2026-12-01"),
+                          ("--starred-by", "M-Colley", "--new", "--start-page", "2")):
+            with self.subTest(arguments=arguments):
+                code, error = self.invoke("discover", *arguments)
+                self.assertEqual(code, 2, error)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.invoke("discover", "--starred-by", "M-Colley", "--new", "--since", "2026-12-01")
+        self.assertEqual(self.github.starred_since.call_count, 1)
+        self.github.discover.assert_not_called()
 
     def test_batch_prepare_combines_groups_exclusions_and_explicit_url_without_mutating_selection(self):
         self.add("owner/a", "owner/b", group="core")
