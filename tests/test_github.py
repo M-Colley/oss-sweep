@@ -294,6 +294,17 @@ class GitHubTests(unittest.TestCase):
     def test_redirects_are_not_followed(self):
         self.assertIsNone(_NoRedirect().redirect_request(None, None, 302, "secret", {}, "https://evil.test"))
 
+    def test_issue_inventory_guides_users_when_a_repository_has_moved(self):
+        client = GitHubClient()
+        client._opener = Mock()
+        client._opener.open.side_effect = HTTPError(
+            "https://api.github.com/repos/owner/old-name",
+            301, "Moved Permanently", {"Location": "https://api.github.com/repositories/123"}, None,
+        )
+        with self.assertRaisesRegex(GitHubError, "Use the repository's current owner/name on GitHub"):
+            client.issues("owner/old-name")
+        client._opener.open.assert_called_once()
+
     def test_transport_authenticates_with_the_first_nonempty_token(self):
         cases = [
             ({}, None),

@@ -120,7 +120,7 @@ python -m oss_sweep repos import repositories.txt --group my-libraries
 
 Replace the example names with your chosen projects. A text import contains one repository per line; blank lines and `#` comment lines are ignored. Imports also accept a JSON array of names/URLs, saved discovery JSON, or an existing repository registry, merging its repositories into the selected group. `repos` alone lists your saved groups; `repos remove OWNER/REPO --group my-libraries` removes a membership.
 
-See [examples/repositories.txt](examples/repositories.txt) for a small import example.
+See [examples/repositories.txt](examples/repositories.txt) for a small import example. For a renamed or transferred repository, use the current owner/name shown on its GitHub page.
 
 Add persistent exclusions to the configuration file selected by `--config`. Use a repository name or GitHub URL to exclude one project, or `OWNER/*` to exclude every repository owned by an account or organization.
 
