@@ -140,6 +140,34 @@ class GitHubIssuesTests(unittest.TestCase):
             self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
         self.assertEqual(request.call_args.kwargs["payload"]["variables"]["after"], "next-page")
 
+    def test_open_pr_claims_every_issue_in_a_standalone_closing_list(self):
+        client = GitHubClient()
+        issue_links = [
+            f'<a data-hovercard-type="issue" href="https://github.com/{REPOSITORY}/issues/{number}">#{number}</a>'
+            for number in (11, 33, 7)
+        ]
+        closing_list = ", ".join(issue_links)
+        body = f'<p><span class="issue-keyword">Fixes</span> {closing_list}.</p>'
+        long_suffix = " still needs a fix " + " " * 210
+        ignored = [
+            cross_reference(f"<blockquote>{body}</blockquote>", 20),
+            cross_reference(f"<p>Discusses {closing_list}.</p>", 21),
+            cross_reference(f"<p>Does not fix {closing_list}.</p>", 22),
+            cross_reference(f"<p>Fixes {closing_list}, which needs its own fix.</p>", 23),
+            cross_reference(f"<p>Fixes {issue_links[0]}.</p><p>See {issue_links[-1]}.</p>", 24),
+            cross_reference(f"<p>Fixes {issue_links[0]}, see {issue_links[-1]}.</p>", 25),
+            cross_reference(f"<p>See {issue_links[0]} Fixes {closing_list}.</p>", 26),
+            cross_reference(f"<p>Fixes {closing_list}{long_suffix}.</p>", 27),
+            cross_reference(f"<p>Fixes{closing_list}.</p>", 28),
+            cross_reference(f"<p>Fixes: {closing_list}.</p>", 29),
+        ]
+        with patch.object(client, "_request_json", side_effect=[
+            pull_request_link_response(timeline=ignored),
+            pull_request_link_response(timeline=[*ignored, cross_reference(body)]),
+        ]):
+            self.assertIsNone(client.open_linked_pull_request(REPOSITORY, 7))
+            self.assertEqual(client.open_linked_pull_request(REPOSITORY, 7), f"https://github.com/{REPOSITORY}/pull/19")
+
     def test_issue_commit_references_show_associated_prs_after_strict_scan(self):
         client = GitHubClient()
         merged = cross_reference("", 238, state="MERGED", merged_at=STAMP)["source"]
