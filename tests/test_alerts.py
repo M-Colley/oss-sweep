@@ -543,8 +543,10 @@ class GitHubPullRequestsTests(unittest.TestCase):
         run.side_effect = [
             account,
             response(first_page, returncode=1),
+            response({"data": {"viewer": page()}}),
             account,
             response({"data": {"viewer": page(pr(3, mergeable="CONFLICTING"))}}),
+            response({"data": {"viewer": page()}}),
         ]
 
         with TemporaryDirectory() as folder:
@@ -561,7 +563,9 @@ class GitHubPullRequestsTests(unittest.TestCase):
             self.assertEqual(second["cycle_checked"], 2)
             self.assertEqual(second["status"], "partial")
             self.assertFalse(second["complete"])
-            self.assertIn("after=next", run.call_args.args[0])
+            self.assertTrue(first["merged_complete"])
+            self.assertTrue(second["merged_complete"])
+            self.assertIn("after=next", run.call_args_list[-2].args[0])
             self.assertEqual(
                 {alert["key"] for alert in store.list(active_only=True)},
                 {

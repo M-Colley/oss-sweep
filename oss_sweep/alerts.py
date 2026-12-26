@@ -12,13 +12,18 @@ import subprocess
 import sys
 import time
 
-from .github import MAINTAINER_ASSOCIATIONS as _MAINTAINERS, GitHubError, validate_repo
+from .github import GitHubError, validate_repo
+from . import pr_signals
 
 
 _PR_PAGE_SIZE = 50
 _DISCUSSION_PAGE_SIZE = 20
 _MAX_DISCUSSION_REQUESTS = 40
 _DISCUSSION_AGE = timedelta(days=14)
+_MERGED_AGE = timedelta(days=30)
+_MERGED_PAGE_SIZE = 25
+_MERGED_PAGES = 4
+_CHECKPOINT_AGE = timedelta(days=7)
 _LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
 _SHA = re.compile(r"[a-fA-F0-9]{40}")
 
@@ -28,11 +33,11 @@ _DISCUSSION = """
     __typename
     ... on IssueComment {
       id createdAt viewerDidAuthor authorAssociation isMinimized
-      author { __typename }
+      author { __typename login } bodyText
     }
     ... on PullRequestReview {
       id submittedAt viewerDidAuthor authorAssociation isMinimized state
-      author { __typename }
+      author { __typename login } bodyText commit { oid } comments { totalCount }
     }
   }
 """
@@ -48,7 +53,18 @@ query ($after: String, $size: Int!, $discussionSize: Int!, $since: DateTime!) {
         id number isDraft mergeable reviewDecision headRefOid
         repository { nameWithOwner }
         commits(last: 1) {
-          nodes { commit { oid statusCheckRollup { state } } }
+          nodes { commit { oid committedDate statusCheckRollup { state } } }
+        }
+        reviewThreads(last: 5) {
+          nodes {
+            isResolved isOutdated
+            comments(last: 1) {
+              nodes {
+                id createdAt viewerDidAuthor authorAssociation isMinimized
+                author { __typename login } bodyText
+              }
+            }
+          }
         }
         timelineItems(last: $discussionSize, since: $since,
                       itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW]) {
@@ -78,6 +94,41 @@ query ($id: ID!, $before: String!, $size: Int!, $since: DateTime!) {
 }
 """
 )
+_MERGED = """
+query ($after: String, $size: Int!, $since: DateTime!) {
+  viewer {
+    login
+    pullRequests(first: $size, after: $after, states: [MERGED],
+                 orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number title mergedAt updatedAt repository { nameWithOwner }
+        timelineItems(last: 12, since: $since,
+            itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW, CROSS_REFERENCED_EVENT, REFERENCED_EVENT]) {
+          nodes {
+            __typename
+            ... on IssueComment {
+              id createdAt viewerDidAuthor authorAssociation isMinimized bodyText
+              author { __typename login }
+            }
+            ... on PullRequestReview {
+              id createdAt submittedAt viewerDidAuthor authorAssociation isMinimized bodyText
+              author { __typename login }
+            }
+            ... on CrossReferencedEvent {
+              id createdAt isCrossRepository
+              source { __typename ... on PullRequest { number state title } }
+            }
+            ... on ReferencedEvent {
+              id createdAt isCrossRepository commit { messageHeadline }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
 
 def _now():
@@ -130,6 +181,33 @@ class _Cycle:
     pending: dict[str, list[int]] | None
     checked: int
 
+    @classmethod
+    def restore(cls, saved, prefix):
+        try:
+            cursors = json.loads(saved["cursors"])
+            pending = json.loads(saved["pending"])
+        except (ValueError, TypeError, RecursionError):
+            return None
+        if (
+            not isinstance(cursors, list)
+            or not all(isinstance(c, str) and 0 < len(c) <= 1024 for c in cursors)
+            or saved["cursor"] not in cursors
+            or type(saved["checked"]) is not int
+            or saved["checked"] < 0
+        ):
+            return None
+        if pending is not None and (
+            not isinstance(pending, dict)
+            or not all(
+                key.startswith(prefix)
+                and isinstance(ids, list)
+                and all(type(i) is int and 0 < i < 2**63 for i in ids)
+                for key, ids in pending.items()
+            )
+        ):
+            return None
+        return cls(saved["cursor"], set(cursors), pending, saved["checked"])
+
 
 @dataclass(frozen=True)
 class _Change:
@@ -143,6 +221,7 @@ class _Change:
     keep_head: str | None = None
     observed_draft: bool = False
     preserve_draft: bool = False
+    group_key: str = ""
 
     def apply(self, connection: sqlite3.Connection) -> dict | None:
         if self.message is None:
@@ -159,28 +238,35 @@ class _Change:
                     "UPDATE alert SET observed_draft = ? "
                     "WHERE key = ? AND resolved_at IS NULL AND fingerprint = ? "
                     "AND observed_draft != ?",
-                    (self.observed_draft, self.key, self.keep_head, self.observed_draft),
+                    (
+                        self.observed_draft,
+                        self.key,
+                        self.keep_head,
+                        self.observed_draft,
+                    ),
                 )
             return None
 
         active = connection.execute(
-            "SELECT id, fingerprint, observed_draft FROM alert "
+            "SELECT id, fingerprint, observed_draft, group_key FROM alert "
             "WHERE key = ? AND resolved_at IS NULL",
             (self.key,),
         ).fetchone()
         if active is not None and active["fingerprint"] == self.fingerprint:
-            if active["observed_draft"] != self.observed_draft:
+            if (
+                active["observed_draft"] != self.observed_draft
+                or active["group_key"] != self.group_key
+            ):
                 connection.execute(
-                    "UPDATE alert SET observed_draft = ? WHERE id = ?",
-                    (self.observed_draft, active["id"]),
+                    "UPDATE alert SET observed_draft = ?, group_key = ? WHERE id = ?",
+                    (self.observed_draft, self.group_key, active["id"]),
                 )
             return None
-        moment = _timestamp(_now())
-        if active is not None:
-            connection.execute(
-                "UPDATE alert SET resolved_at = ? WHERE key = ? AND resolved_at IS NULL",
-                (moment, self.key),
-            )
+        repeated = (
+            active is not None
+            and self.group_key
+            and self.group_key == active["group_key"]
+        )
         if (
             self.once
             and connection.execute(
@@ -189,14 +275,36 @@ class _Change:
             ).fetchone()
             is not None
         ):
+            if (
+                active is not None
+                and not repeated
+                and not self.key.startswith("merged:")
+            ):
+                _Change(self.key).apply(connection)
             return None
+        moment = _timestamp(_now())
+        if active is not None:
+            connection.execute(
+                "UPDATE alert SET resolved_at = ? WHERE key = ? AND resolved_at IS NULL",
+                (moment, self.key),
+            )
         cursor = connection.execute(
             """
-            INSERT INTO alert(key, fingerprint, message, url, created_at, observed_draft)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO alert(key, fingerprint, message, url, created_at, observed_draft, group_key)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (self.key, self.fingerprint, self.message, self.url, moment, self.observed_draft),
+            (
+                self.key,
+                self.fingerprint,
+                self.message,
+                self.url,
+                moment,
+                self.observed_draft,
+                self.group_key,
+            ),
         )
+        if repeated:
+            return None
         return {
             "id": cursor.lastrowid,
             "key": self.key,
@@ -204,6 +312,7 @@ class _Change:
             "url": self.url,
             "created_at": moment,
             "resolved_at": None,
+            **({"group_key": self.group_key} if self.group_key else {}),
         }
 
 
@@ -225,7 +334,8 @@ class AlertStore:
                     url TEXT,
                     created_at TEXT NOT NULL,
                     resolved_at TEXT,
-                    observed_draft INTEGER NOT NULL DEFAULT 0
+                    observed_draft INTEGER NOT NULL DEFAULT 0,
+                    group_key TEXT NOT NULL DEFAULT ''
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS active_alert_key ON alert(key)
                     WHERE resolved_at IS NULL;
@@ -236,18 +346,29 @@ class AlertStore:
                     cursors TEXT NOT NULL,
                     pending TEXT NOT NULL,
                     checked INTEGER NOT NULL,
-                    include_drafts INTEGER NOT NULL DEFAULT 0
+                    include_drafts INTEGER NOT NULL DEFAULT 0,
+                    saved_at INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS monitor_health (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     failures INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS merged_progress (
+                    account TEXT PRIMARY KEY,
+                    cursor TEXT NOT NULL,
+                    saved_at TEXT NOT NULL
                 );
             """)
             self._ensure_monitor_columns(connection)
 
     @staticmethod
     def _ensure_monitor_columns(connection):
-        columns = (("alert", "observed_draft"), ("monitor_progress", "include_drafts"))
+        columns = (
+            ("alert", "observed_draft"),
+            ("alert", "group_key"),
+            ("monitor_progress", "include_drafts"),
+            ("monitor_progress", "saved_at"),
+        )
 
         def has_column(table, column):
             return any(
@@ -261,8 +382,13 @@ class AlertStore:
             connection.execute("BEGIN IMMEDIATE")
             for table, column in columns:
                 if not has_column(table, column):
+                    declaration = (
+                        "TEXT NOT NULL DEFAULT ''"
+                        if column == "group_key"
+                        else "INTEGER NOT NULL DEFAULT 0"
+                    )
                     connection.execute(
-                        f"ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+                        f"ALTER TABLE {table} ADD COLUMN {column} {declaration}"
                     )
 
     def _connect(self):
@@ -283,29 +409,40 @@ class AlertStore:
         with closing(self._connect()) as connection, connection:
             _Change(key).apply(connection)
 
+    def acknowledge(self, alert_id: int):
+        """Close one post-merge event by ID without clearing a newer report."""
+        if not 0 < alert_id < 2**63:
+            raise ValueError("Choose a positive post-merge alert ID.")
+        with closing(self._connect()) as connection, connection:
+            result = connection.execute(
+                "UPDATE alert SET resolved_at = ? "
+                "WHERE id = ? AND resolved_at IS NULL AND key GLOB 'merged:*'",
+                (_timestamp(_now()), alert_id),
+            )
+            if result.rowcount != 1:
+                raise ValueError("Choose an active post-merge alert ID from alerts.")
+
     def list(self, active_only: bool = False) -> list[dict]:
-        query = "SELECT id, key, message, url, created_at, resolved_at FROM alert"
+        query = "SELECT id, key, message, url, created_at, resolved_at, group_key FROM alert"
         if active_only:
             query += " WHERE resolved_at IS NULL"
         with closing(self._connect()) as connection:
             return [
-                dict(row) for row in connection.execute(query + " ORDER BY id DESC")
+                {k: row[k] for k in row.keys() if k != "group_key" or row[k]}
+                for row in connection.execute(query + " ORDER BY id DESC")
             ]
 
     def _cycle(self, prefix, include_drafts):
         with closing(self._connect()) as connection:
             saved = connection.execute(
                 "SELECT cursor, cursors, pending, checked, include_drafts "
-                "FROM monitor_progress WHERE account = ?",
-                (prefix,),
+                "FROM monitor_progress WHERE account = ? AND (saved_at = 0 OR saved_at >= ?)",
+                (prefix, int((_now() - _CHECKPOINT_AGE).timestamp())),
             ).fetchone()
             if saved is not None and saved["include_drafts"] == include_drafts:
-                return _Cycle(
-                    saved["cursor"],
-                    set(json.loads(saved["cursors"])),
-                    json.loads(saved["pending"]),
-                    saved["checked"],
-                )
+                restored = _Cycle.restore(saved, prefix)
+                if restored is not None:
+                    return restored
             active = connection.execute(
                 "SELECT id, key FROM alert WHERE resolved_at IS NULL AND substr(key, 1, ?) = ?",
                 (len(prefix), prefix),
@@ -327,8 +464,8 @@ class AlertStore:
             if cycle.cursor is not None:
                 connection.execute(
                     "INSERT OR REPLACE INTO monitor_progress"
-                    "(account, cursor, cursors, pending, checked, include_drafts)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    "(account, cursor, cursors, pending, checked, include_drafts, saved_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         prefix,
                         cycle.cursor,
@@ -336,6 +473,7 @@ class AlertStore:
                         json.dumps(cycle.pending),
                         cycle.checked,
                         include_drafts,
+                        int(_now().timestamp()),
                     ),
                 )
                 return alerts
@@ -343,10 +481,11 @@ class AlertStore:
             if cycle.pending:
                 moment = _timestamp(_now())
                 connection.executemany(
-                    "UPDATE alert SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL",
+                    "UPDATE alert SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL "
+                    "AND substr(key, 1, ?) = ?",
                     (
-                        (moment, identity)
-                        for identities in cycle.pending.values()
+                        (moment, identity, len(key) + 1, key + ":")
+                        for key, identities in cycle.pending.items()
                         for identity in identities
                     ),
                 )
@@ -378,6 +517,30 @@ class AlertStore:
                 "Check gh auth status --hostname github.com and the monitor log.",
             )
         return None
+
+    def _merged_cursor(self, account):
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT cursor FROM merged_progress WHERE account = ? AND saved_at >= ?",
+                (account, _timestamp(_now() - _CHECKPOINT_AGE)),
+            ).fetchone()
+        cursor = row["cursor"] if row else None
+        return cursor if isinstance(cursor, str) and 0 < len(cursor) <= 1024 else None
+
+    def _save_merged(self, account, cursor, changes):
+        with closing(self._connect()) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            added = [event for change in changes if (event := change.apply(connection))]
+            if cursor is None:
+                connection.execute(
+                    "DELETE FROM merged_progress WHERE account = ?", (account,)
+                )
+            else:
+                connection.execute(
+                    "INSERT OR REPLACE INTO merged_progress VALUES (?, ?, ?)",
+                    (account, cursor, _timestamp(_now())),
+                )
+            return added
 
 
 class _GatewayTimeout(GitHubError):
@@ -526,7 +689,19 @@ class GitHubPullRequests:
         viewer = self._query("query { viewer { login } }").get("viewer")
         return viewer.get("login") if isinstance(viewer, dict) else None
 
+    def merged(self, after, since):
+        return self._query(
+            _MERGED, after=after, size=_MERGED_PAGE_SIZE, since=since
+        ).get("viewer")
+
     def discussion(self, node_id, before, since):
+        try:
+            return self._discussion(node_id, before, since)
+        except GitHubError:
+            self.discussion_unavailable = True
+            raise
+
+    def _discussion(self, node_id, before, since):
         node = self._query(
             _MORE_DISCUSSION,
             id=node_id,
@@ -558,7 +733,9 @@ def _connection(value, size, more_field, cursor_field):
 
 def _pull_request(pr):
     if pr is None:
-        raise GitHubError("GitHub could not read a pull request on this inventory page.")
+        raise GitHubError(
+            "GitHub could not read a pull request on this inventory page."
+        )
     if isinstance(pr, dict) and type(pr.get("number")) is int and pr["number"] > 0:
         repository = pr.get("repository")
         repo = repository.get("nameWithOwner") if isinstance(repository, dict) else None
@@ -581,6 +758,8 @@ def _latest_discussion(client, pr, since, discussion_budget):
     cutoff = datetime.fromisoformat(since)
     page = pr.get("timelineItems")
     cursors = set()
+    thread = pr_signals.active_thread(pr, cutoff)
+    approved = set()
     while True:
         nodes, before = _connection(
             page, _DISCUSSION_PAGE_SIZE, "hasPreviousPage", "startCursor"
@@ -592,9 +771,13 @@ def _latest_discussion(client, pr, since, discussion_budget):
                 )
             if item.get("isMinimized") is True:
                 continue
+            author = item.get("author") or {}
+            login = author.get("login") if isinstance(author, dict) else None
             if item.get("__typename") == "IssueComment":
                 stamp = item.get("createdAt")
             elif item.get("__typename") == "PullRequestReview":
+                if item.get("state") == "APPROVED" and login:
+                    approved.add(login)
                 if item.get("state") != "COMMENTED":
                     continue
                 stamp = item.get("submittedAt")
@@ -602,30 +785,19 @@ def _latest_discussion(client, pr, since, discussion_budget):
                 raise GitHubError(
                     "GitHub returned an unknown pull request discussion event."
                 )
-            try:
-                recent = datetime.fromisoformat(stamp) >= cutoff
-            except (ValueError, TypeError):
-                raise GitHubError(
-                    "GitHub returned an invalid pull request discussion timestamp."
-                ) from None
-            if not recent:
+            stamp = pr_signals.timestamp(stamp)
+            if stamp < cutoff:
                 continue
             if item.get("viewerDidAuthor") is True:
-                return None
-            author = item.get("author")
-            association = item.get("authorAssociation")
-            if (
-                isinstance(author, dict)
-                and author.get("__typename") == "User"
-                and association in _MAINTAINERS
-            ):
-                if not _valid_id(item.get("id")):
-                    raise GitHubError(
-                        "GitHub returned an invalid pull request discussion event ID."
-                    )
-                return item["id"]
+                return thread[1] if thread else None
+            if pr_signals.maintainer(item) and login not in approved:
+                if pr_signals.satisfied(pr, item, stamp):
+                    continue
+                if thread and thread[0] > stamp:
+                    return thread[1]
+                return pr_signals.feedback_id(item)
         if before is None:
-            return None
+            return thread[1] if thread else None
         if before in cursors or not _valid_id(pr.get("id")):
             raise GitHubError(
                 "GitHub returned an invalid discussion pagination cursor."
@@ -665,15 +837,20 @@ def _plan_pr(client, pr, key, label, url, since, discussion_budget, *, include_d
     changes, errors = [], []
     draft = pr.get("isDraft")
 
-    def update(kind, message, *, target=url, fingerprint="", once=False):
+    def update(kind, message, *, target=url, fingerprint="", once=False, group_key=""):
         alert_key = f"{key}:{kind}"
         if message is None:
             changes.append(_Change(alert_key))
         else:
             changes.append(
                 _Change(
-                    alert_key, f"{label}. {message}", target, fingerprint, once,
+                    alert_key,
+                    f"{label}. {message}",
+                    target,
+                    fingerprint,
+                    once,
                     observed_draft=draft,
+                    group_key=group_key,
                 )
             )
 
@@ -722,8 +899,168 @@ def _plan_pr(client, pr, key, label, url, since, discussion_budget, *, include_d
         errors.append(f"{label}. {error}")
     else:
         message = "Review a recent maintainer comment." if latest else None
-        update("discussion", message, fingerprint=latest or "", once=True)
+        fingerprint, group_key = latest or ("", "")
+        update(
+            "discussion",
+            message,
+            fingerprint=fingerprint,
+            once=True,
+            group_key=group_key,
+        )
     return changes, errors
+
+
+def _post_merge_changes(pr, login, cutoff):
+    repo, number = _pull_request(pr)
+    merged = pr_signals.timestamp(pr.get("mergedAt"))
+    timeline = pr.get("timelineItems")
+    items = timeline.get("nodes") if isinstance(timeline, dict) else None
+    if not isinstance(items, list) or len(items) > 12:
+        raise GitHubError("GitHub did not return a valid post-merge timeline.")
+    latest = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise GitHubError("GitHub returned an invalid post-merge timeline event.")
+        stamp = pr_signals.timestamp(item.get("submittedAt") or item.get("createdAt"))
+        if stamp <= merged or stamp < cutoff:
+            continue
+        signal = pr_signals.post_merge_signal(pr, item)
+        if not signal:
+            continue
+        kind, message = signal
+        fingerprint, _ = pr_signals.feedback_id(item)
+        if item["__typename"] == "CrossReferencedEvent":
+            fingerprint += ":" + item["source"]["state"]
+        elif item["__typename"] == "ReferencedEvent" and kind in latest:
+            continue
+        latest[kind] = _Change(
+            f"merged:{login}:{repo.lower()}#{number}:{kind}",
+            f"{repo}#{number}. {message}",
+            f"https://github.com/{repo}/pull/{number}",
+            fingerprint,
+            once=True,
+        )
+    # A confirmed merge retires open conditions even during a partial open cycle.
+    prefix = f"github:{login}:{repo.lower()}#{number}:"
+    return [
+        *(
+            _Change(prefix + kind)
+            for kind in ("discussion", "changes", "conflict", "ci")
+        ),
+        *latest.values(),
+    ]
+
+
+def _monitor_merged(store, client, login, result):
+    # Always revisit the newest page, then continue the bounded backfill.
+    resume = store._merged_cursor(login)
+    cursor = None
+    cutoff = _now() - _MERGED_AGE
+    seen = set()
+    result["merged_checked"] = 0
+    result["merged_complete"] = False
+    error_count = len(result["errors"])
+    try:
+        for _ in range(_MERGED_PAGES):
+            viewer = client.merged(cursor, _timestamp(cutoff))
+            if not isinstance(viewer, dict) or viewer.get("login") != login:
+                raise GitHubError(
+                    "GitHub account changed during post-merge monitoring."
+                )
+            nodes, after = _connection(
+                viewer.get("pullRequests"),
+                _MERGED_PAGE_SIZE,
+                "hasNextPage",
+                "endCursor",
+            )
+            changes = []
+            for pr in nodes:
+                try:
+                    _pull_request(pr)
+                    if pr_signals.timestamp(pr.get("updatedAt")) < cutoff:
+                        after = None
+                        break
+                    changes.extend(_post_merge_changes(pr, login.lower(), cutoff))
+                    result["merged_checked"] += 1
+                except GitHubError as error:
+                    result["errors"].append(str(error))
+            if after and cursor is None and resume:
+                after = resume
+            if after and after in seen:
+                raise _InvalidCursor("GitHub repeated a post-merge cursor.")
+            seen.add(after)
+            result["alerts"].extend(store._save_merged(login, after, changes))
+            cleared = {change.key for change in changes if change.message is None}
+            result["alerts"] = [
+                alert for alert in result["alerts"] if alert["key"] not in cleared
+            ]
+            if after is None:
+                result["merged_complete"] = len(result["errors"]) == error_count
+                break
+            cursor = after
+    except _InvalidCursor as error:
+        store._save_merged(login, None, [])
+        result["errors"].append(f"{error} Restarting post-merge checks next run.")
+    except GitHubError as error:
+        result["errors"].append(f"Post-merge check. {error}")
+
+
+def repeated_feedback(alerts, account=None):
+    """Group only exact normalized requests by one reviewer in one repository."""
+    groups = {}
+    for alert in alerts:
+        group_key = alert.get("group_key")
+        key = alert["key"]
+        if (
+            not group_key
+            or not key.startswith("github:")
+            or not key.endswith(":discussion")
+        ):
+            continue
+        match = re.fullmatch(
+            r"github:([a-z0-9-]{1,39}):([^:#]+)#([1-9]\d{0,18}):discussion", key
+        )
+        if not match:
+            continue
+        login, repo, number = match.groups()
+        if account and login != account.lower():
+            continue
+        try:
+            validate_repo(repo)
+        except ValueError:
+            continue
+        groups.setdefault((login, repo, group_key), {})[key] = int(number)
+    return [
+        (repo, members) for (_, repo, _), members in groups.items() if len(members) > 1
+    ]
+
+
+def _desktop_summary(alerts):
+    groups = {}
+    combined = set()
+    for repo, members in repeated_feedback(alerts):
+        numbers = ", ".join(f"#{n}" for n in sorted(members.values())[:4])
+        more = " and others" if len(members) > 4 else ""
+        groups[
+            f"{repo}. Repeated feedback on {len(members)} PRs ({numbers}{more})."
+        ] = []
+        combined.update(members)
+    for alert in alerts:
+        if alert["key"] in combined:
+            continue
+        message = alert["message"]
+        if alert["key"].startswith(("github:", "merged:")):
+            label, _, action = message.partition(". ")
+            groups.setdefault(label, []).append(action)
+        else:
+            groups.setdefault(message, [])
+    lines = [
+        ". ".join([label, " ".join(actions)]) if actions else label
+        for label, actions in list(groups.items())[:5]
+    ]
+    if len(groups) > 5:
+        lines.append(f"{len(groups) - 5} more items.")
+    return "\n".join(lines)
 
 
 def _result():
@@ -745,8 +1082,9 @@ def _monitor(store, client, max_pages, *, include_drafts):
             raise GitHubError("GitHub did not return a valid account identity.")
     except GitHubError as error:
         result["errors"].append(str(error))
-        return result, True
+        return result, True, False
     prefix = f"github:{login.lower()}:"
+    result["account"] = login
     cycle = store._cycle(prefix, include_drafts)
     since = _timestamp(_now() - _DISCUSSION_AGE)
     checked = set()
@@ -824,14 +1162,20 @@ def _monitor(store, client, max_pages, *, include_drafts):
             break
     result["checked"] = len(checked)
     result["cycle_checked"] = cycle.checked
-    return result, read_failed and not checked
+    return result, read_failed and not checked, not read_failed
 
 
 def monitor_pull_requests(
-    state_dir: Path, *, desktop=False, max_pages=10, client=None, inbox=None,
+    state_dir: Path,
+    *,
+    desktop=False,
+    max_pages=10,
+    client=None,
+    inbox=None,
     include_drafts=False,
+    skip_merged=False,
 ) -> dict:
-    """Check the current github.com account for open pull requests requiring action."""
+    """Check authored GitHub pull requests for open and post-merge interventions."""
     if type(max_pages) is not int or not 1 <= max_pages <= 200:
         raise ValueError("Monitor page limit must be an integer from 1 to 200.")
     if inbox is not None:
@@ -857,9 +1201,16 @@ def monitor_pull_requests(
             return result
         if client is None:
             client = GitHubPullRequests(max_seconds=min(1200, max(120, 12 * max_pages)))
-        result, unavailable = _monitor(
+        result, unavailable, inventory_ok = _monitor(
             store, client, max_pages, include_drafts=include_drafts
         )
+        if (
+            not skip_merged
+            and inventory_ok
+            and not getattr(client, "discussion_unavailable", False)
+            and hasattr(client, "merged")
+        ):
+            _monitor_merged(store, client, result["account"], result)
         alerts = result["alerts"]
         health_alert = store._monitor_health(unavailable)
         if health_alert is not None:
@@ -867,13 +1218,11 @@ def monitor_pull_requests(
         if inbox:
             from .inbox import write_inbox
 
-            write_inbox(state_dir, inbox, result)
+            write_inbox(state_dir, inbox, result, require_account=True)
             result["inbox"] = str(inbox)
         if desktop and alerts:
             alerts.sort(key=lambda a: a["key"].endswith((":ci", ":conflict")))
-            message = "\n".join(alert["message"] for alert in alerts[:5])
-            if len(alerts) > 5:
-                message += f"\n{len(alerts) - 5} more alerts."
+            message = _desktop_summary(alerts)
             if inbox and sys.platform == "win32":
                 message += "\n\nOpen the local PR inbox?"
             elif inbox:

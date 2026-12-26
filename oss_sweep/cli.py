@@ -1142,9 +1142,11 @@ def _parser():
     monitor.add_argument("--desktop", action="store_true")
     monitor.add_argument("--inbox", type=Path, help="Save a searchable local HTML report of active alerts")
     monitor.add_argument("--max-pages", type=int, default=10)
+    monitor.add_argument("--skip-merged", action="store_true", help="Check open PRs only")
     monitor.add_argument("--include-drafts", action="store_true", help="Report intervention alerts on draft pull requests too")
     alerts = commands.add_parser("alerts", help="Read the local intervention inbox")
     alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
+    alerts.add_argument("--acknowledge", type=int, metavar="ID", help="Resolve one local post-merge alert by ID")
     triage = commands.add_parser("ci-triage", help="Classify failing checks on pull requests against the base branch (read-only)")
     triage.add_argument("prs", nargs="+", metavar="PR", help="OWNER/REPO#N or https://github.com/OWNER/REPO/pull/N")
     triage.add_argument("--peer-prs", type=int, default=0, metavar="N",
@@ -1342,12 +1344,15 @@ def main(argv=None, *, managed_launcher=None):
         if args.command == "monitor":
             summary = monitor_pull_requests(
                 state, desktop=args.desktop, max_pages=args.max_pages,
-                inbox=args.inbox, include_drafts=args.include_drafts,
+                inbox=args.inbox, include_drafts=args.include_drafts, skip_merged=args.skip_merged,
             )
             _emit(summary)
             return 0 if summary["status"] == "ok" else 2
         if args.command == "alerts":
-            _emit({"status": "inbox", "alerts": AlertStore(state).list(active_only=not args.all)})
+            store = AlertStore(state)
+            if args.acknowledge is not None:
+                store.acknowledge(args.acknowledge)
+            _emit({"status": "inbox", "alerts": store.list(active_only=not args.all)})
             return 0
         if args.command == "ci-triage":
             result = ci_triage.triage(args.prs, peer_prs=args.peer_prs)

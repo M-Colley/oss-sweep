@@ -1,4 +1,4 @@
-"""Write a standalone HTML snapshot of open pull requests that need attention."""
+"""Write a standalone HTML snapshot of pull requests that need attention."""
 
 from base64 import b64encode
 from datetime import UTC, datetime
@@ -7,22 +7,27 @@ from html import escape
 from pathlib import Path
 import re
 
-from .alerts import AlertStore
+from .alerts import AlertStore, repeated_feedback
 from .github import validate_repo
 
 
 _KINDS = {
+    "revert": ("Linked revert", "merged", ""),
+    "regression": ("Possible regression", "merged", ""),
     "changes": ("Changes requested", "maintainer", "/files"),
     "discussion": ("Maintainer comment", "maintainer", ""),
     "conflict": ("Merge conflict", "conflicts", ""),
     "ci": ("Failed checks", "checks", "/checks"),
 }
 _GROUPS = {
+    "merged": "After merge",
     "maintainer": "Maintainer follow-ups",
     "conflicts": "Merge conflicts",
     "checks": "Failed checks",
 }
-_KEY = re.compile(r"github:[a-z0-9-]{1,39}:([^:#]+)#([1-9][0-9]{0,18}):([a-z]+)")
+_KEY = re.compile(
+    r"(github|merged):([a-z0-9-]{1,39}):([^:#]+)#([1-9][0-9]{0,18}):([a-z]+)"
+)
 _PR_URL = re.compile(
     r"(https://github\.com/([^/]+/[^/]+)/pull/([1-9][0-9]{0,18}))(/files|/checks)?"
 )
@@ -130,7 +135,7 @@ _SCRIPT = r"""
 """
 
 
-def _pr_groups(alerts):
+def _pr_groups(alerts, account=None):
     pulls = {}
     worker_count = 0
     for alert in alerts:
@@ -143,7 +148,9 @@ def _pr_groups(alerts):
         link = _PR_URL.fullmatch(url)
         if not identity or not link:
             continue
-        repo, number, kind = identity.groups()
+        scope, login, repo, number, kind = identity.groups()
+        if account and login != account.lower():
+            continue
         base, linked_repo, linked_number, suffix = link.groups()
         try:
             validate_repo(linked_repo)
@@ -153,11 +160,13 @@ def _pr_groups(alerts):
             repo != linked_repo.lower()
             or linked_number != number
             or kind not in _KINDS
+            or (scope == "merged") != (_KINDS[kind][1] == "merged")
             or (suffix or "") != _KINDS[kind][2]
         ):
             continue
         pull = pulls.setdefault((repo, number), (linked_repo, base, {}))
-        pull[2].setdefault(kind, url)
+        alert_id = alert.get("id") if scope == "merged" else None
+        pull[2].setdefault(kind, (url, alert_id if type(alert_id) is int else None))
 
     groups = {group: [] for group in _GROUPS}
     for (_, number), (repo, base, active) in pulls.items():
@@ -178,9 +187,9 @@ def _card(repo, number, base, kinds, active):
         )
     )
     conditions = "".join(
-        f'<li><a class="condition" data-kind="{kind}" href="{escape(active[kind])}" '
+        f'<li><a class="condition" data-kind="{kind}" href="{escape(active[kind][0])}" '
         f'rel="noreferrer" aria-label="{escape(_KINDS[kind][0] + " on " + label)}">'
-        f"{_KINDS[kind][0]}</a></li>"
+        f"{_KINDS[kind][0]}{f' · ID {active[kind][1]}' if active[kind][1] else ''}</a></li>"
         for kind in kinds
     )
     return (
@@ -211,10 +220,30 @@ def _source_hash(text):
     return b64encode(sha256(text.encode("utf-8")).digest()).decode("ascii")
 
 
-def write_inbox(state: Path, destination: Path, summary: dict) -> None:
+def write_inbox(
+    state: Path, destination: Path, summary: dict, *, require_account=False
+) -> None:
     from .cli import _atomic_write
 
-    groups, workers = _pr_groups(AlertStore(state).list(active_only=True))
+    unavailable = require_account and not summary.get("account")
+    alerts = [] if unavailable else AlertStore(state).list(active_only=True)
+    groups, workers = _pr_groups(alerts, summary.get("account"))
+    repeated = []
+    for repo, members in repeated_feedback(alerts, summary.get("account")):
+        links = " ".join(
+            f'<a href="https://github.com/{escape(repo)}/pull/{number}" rel="noreferrer">#{number}</a>'
+            for number in sorted(members.values())
+        )
+        repeated.append(
+            f"<p><strong>{escape(repo)}</strong> · Same request on {len(members)} PRs · {links}</p>"
+        )
+    digest = (
+        '<aside class="worker-note"><strong>Repeated reviewer feedback</strong>'
+        + "".join(repeated)
+        + "</aside>"
+        if repeated
+        else ""
+    )
     count = sum(map(len, groups.values()))
     result_count = (
         f"{count:,} pull request" if count == 1 else f"{count:,} pull requests"
@@ -234,6 +263,12 @@ def write_inbox(state: Path, destination: Path, summary: dict) -> None:
         for group, name in _GROUPS.items()
         if groups[group]
     )
+    if groups["merged"]:
+        sections = (
+            '<p class="worker-note">After checking a post-merge report, run '
+            "<code>oss-sweep alerts --acknowledge ID</code> with the same state directory. "
+            "The next scan refreshes this page.</p>" + sections
+        )
     options = "".join(
         f'<option value="{kind}">{name}</option>'
         for kind, (name, _, _) in _KINDS.items()
@@ -249,6 +284,9 @@ def write_inbox(state: Path, destination: Path, summary: dict) -> None:
         if not count
         else ""
     )
+    if unavailable:
+        empty = '<p class="empty">GitHub account unavailable. Sign in and run the monitor again.</p>'
+        status = "Unavailable"
     policy = (
         "default-src 'none'; base-uri 'none'; form-action 'none'; "
         f"style-src 'sha256-{_source_hash(_STYLE)}'; script-src 'sha256-{_source_hash(_SCRIPT)}'"
@@ -270,11 +308,12 @@ def write_inbox(state: Path, destination: Path, summary: dict) -> None:
 <h1>Pull request inbox</h1>
 <p class="updated">Updated {_timestamp(summary)}</p>
 <dl class="metrics">
-<div class="metric"><dt>PRs checked this run</dt><dd>{checked}</dd></div>
-<div class="metric"><dt>Inventory</dt><dd>{status}</dd></div>
+<div class="metric"><dt>Open PRs checked</dt><dd>{checked}</dd></div>
+<div class="metric"><dt>Open inventory</dt><dd>{status}</dd></div>
 <div class="metric"><dt>Scan errors</dt><dd>{errors}</dd></div>
 </dl>
 </header>
+{digest}
 <div id="controls" class="controls" role="search" aria-label="Filter pull requests" hidden>
 <div><label for="search">Find a pull request</label><input id="search" type="search"
  placeholder="Repository or PR number" autocomplete="off"></div>
