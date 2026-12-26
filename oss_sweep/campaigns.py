@@ -28,7 +28,10 @@ def select_repositories(explicit, groups, store, excludes=(), limit=20):
         raise ValueError("Explicit repositories and groups must be arrays")
     if isinstance(excludes, (str, bytes)) or not isinstance(excludes, (tuple, list, set, frozenset)):
         raise ValueError("Repository exclusions must be an array of repository references or OWNER/* patterns")
+    from .publication import exclusions
+
     excluded = {normalize_repository_exclusion(value) for value in excludes}
+    excluded.update(exclusions())
     candidates = [normalize_repository(value) for value in explicit]
     for group in groups:
         if not isinstance(group, str) or not group.strip():

@@ -249,6 +249,8 @@ def _review(args, config, state, result_sink=None, queued_task=None, *, audit=No
                   "reservation_id": reservation, "reserved_tokens": reserved_tokens,
                   "reserved_microusd": reserved_cost}
     try:
+        if audit:
+            nonce = gate.Gate(state).begin_audit(audit[0], prompt)
         options = {"system_prompt": system} if audit else {}
         result = providers.complete(settings, prompt, maximum_output, **options)
     except providers.ProviderError as failure:
@@ -264,7 +266,8 @@ def _review(args, config, state, result_sink=None, queued_task=None, *, audit=No
             usage["retry_after_seconds"] = failure.retry_after_seconds
         usage.update(provenance)
         if audit:
-            _emit(gate.save_audit(state, audit[0], "", usage, str(failure)), sys.stderr)
+            _emit(gate.save_audit(state, audit[0], "", usage, str(failure),
+                                  payload=prompt, nonce=nonce), sys.stderr)
             return 2
         return _save_result(state, task, "", route, usage, str(failure), result_sink=result_sink)
     except (Exception, KeyboardInterrupt):
@@ -275,7 +278,7 @@ def _review(args, config, state, result_sink=None, queued_task=None, *, audit=No
     usage.update(provenance)
     usage["overrun"] = usage["total_tokens"] > reserved_tokens or usage["microusd"] > reserved_cost
     if audit:
-        event = gate.save_audit(state, audit[0], result.text, usage)
+        event = gate.save_audit(state, audit[0], result.text, usage, payload=prompt, nonce=nonce)
         _emit(event)
         return 0 if event.get("verdict") == "approve" else 3
     return _save_result(state, task, result.text, route, usage, result_sink=result_sink)
@@ -1142,9 +1145,11 @@ def _parser():
     monitor.add_argument("--desktop", action="store_true")
     monitor.add_argument("--inbox", type=Path, help="Save a searchable local HTML report of active alerts")
     monitor.add_argument("--max-pages", type=int, default=10)
+    monitor.add_argument("--skip-merged", action="store_true", help="Check open PRs only")
     monitor.add_argument("--include-drafts", action="store_true", help="Report intervention alerts on draft pull requests too")
     alerts = commands.add_parser("alerts", help="Read the local intervention inbox")
     alerts.add_argument("--all", action="store_true", help="Include resolved alerts")
+    alerts.add_argument("--acknowledge", type=int, metavar="ID", help="Resolve one local post-merge alert by ID")
     triage = commands.add_parser("ci-triage", help="Classify failing checks on pull requests against the base branch (read-only)")
     triage.add_argument("prs", nargs="+", metavar="PR", help="OWNER/REPO#N or https://github.com/OWNER/REPO/pull/N")
     triage.add_argument("--peer-prs", type=int, default=0, metavar="N",
@@ -1342,12 +1347,15 @@ def main(argv=None, *, managed_launcher=None):
         if args.command == "monitor":
             summary = monitor_pull_requests(
                 state, desktop=args.desktop, max_pages=args.max_pages,
-                inbox=args.inbox, include_drafts=args.include_drafts,
+                inbox=args.inbox, include_drafts=args.include_drafts, skip_merged=args.skip_merged,
             )
             _emit(summary)
             return 0 if summary["status"] == "ok" else 2
         if args.command == "alerts":
-            _emit({"status": "inbox", "alerts": AlertStore(state).list(active_only=not args.all)})
+            store = AlertStore(state)
+            if args.acknowledge is not None:
+                store.acknowledge(args.acknowledge)
+            _emit({"status": "inbox", "alerts": store.list(active_only=not args.all)})
             return 0
         if args.command == "ci-triage":
             result = ci_triage.triage(args.prs, peer_prs=args.peer_prs)
@@ -1444,6 +1452,12 @@ def main(argv=None, *, managed_launcher=None):
             return 2 if result["incomplete_results"] else 0
         planning = args.command in ("gate", "bundle", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
         using_default_limits = planning and not config_path.is_file()
+        if args.command == "gate" and using_default_limits:
+            live = (args.action in ("authorize", "publish")
+                    or (args.action == "issue" and not args.offline and not args.template)
+                    or (args.action == "permissions" and args.verify))
+            if live:
+                raise ValueError(f"Missing operator policy at {config_path}. Check --config or run init")
         if not config_path.is_file() and not planning:
             raise ValueError(f"No configuration at {config_path}. Start with: python -m oss_sweep init")
         config = tomllib.loads(DEFAULT_CONFIG) if using_default_limits else load_config(config_path)

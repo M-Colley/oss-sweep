@@ -61,8 +61,11 @@ python -m unittest discover -s tests -p test_gate.py -v
 
 - `fleet` assigns each project to one numbered PC. Workers reuse verified Git blobs and [offline bundles](BUNDLE.md) from existing GitHub, GitLab or Codeberg checkouts.
 - [`supervise`](RECOVERY.md) runs bounded batches, waits for allowance resets and isolates uncertain calls after a restart. Use Task Scheduler or a systemd timer to invoke it periodically.
+- [`gate permissions --verify` and `gate issue`](PUBLICATION.md) show current grants and preview an attributed bug report. Reuse an existing issue before filing one. An agent discovery needs a maintainer invitation or explicit prior permission for automatic fixes.
+- [Clean verification](CLEAN_RUN.md) runs approved Python checks in fresh processes on disposable test hosts. Publication requires the coordinator's latest blind audit and matching Linux and Windows receipts.
 - `gate prepare` exports a blind review packet. `gate audit` requests a fresh, budgeted review. `gate check` validates supplied evidence, including a maintainer's design agreement for a feature, and produces a local PR draft.
-- `gate enroll`, `gate reserve` and `gate pause` manage one coordinator's local submission ledger. Enrollment defaults to one reservation per project per UTC day, with a maximum of ten. A separate authorized publisher submits the PR.
+- [`gate authorize` and `gate publish`](PUBLICATION.md) check project consent, issue demand, the reviewed branch revisions and live GitHub activity. Preview first. Only the trusted coordinator's explicit `--submit` creates a PR. Use `gate reconcile` after a timeout and `gate pause` to withdraw permission.
+- [Performance evidence](PERFORMANCE.md) reports paired results and tradeoffs. Publication verifies the fixture hash and regenerates the measurement table.
 - [`monitor --desktop --inbox PR-Inbox.html`](ALERTS.md) reads your authored GitHub PRs and saves a searchable intervention list.
 
 ## Triage failing checks on a pull request
@@ -192,7 +195,7 @@ python -m oss_sweep pr-limit OWNER/REPO --author USER --limit 10 --since 2026-12
 
 The command reads the repository's pull requests in creation order and counts drafts, closed PRs and merged PRs from the requested author. The default window is the current UTC date. Pass `--since YYYY-MM-DD` to count from that date's UTC midnight, or supply a timestamp with seconds and a `Z` or `+00:00` suffix. The selected start and the check's UTC start time are inclusive. When both a daily and a campaign cap apply, run both checks.
 
-The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. No local configuration is required. Run the check just before opening a pull request and coordinate concurrent submissions. The result reflects observed GitHub state and reserves no slots. The count includes PRs opened from `gate reserve` slots. Subtract those before you pass the count to `gate reserve --external-count`, because the gate already counts its own reservations.
+The command exits with `0` if capacity remains, `1` if the limit is reached, and `2` if it cannot verify the count. It reserves no slots. Use the [publication coordinator](PUBLICATION.md) for shared campaigns.
 
 ## Check a design agreement
 

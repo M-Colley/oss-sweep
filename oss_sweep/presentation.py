@@ -141,7 +141,7 @@ def _budget(data):
 def _fallback(data, depth=0):
     lines = []
     for key, value in data.items():
-        if key in _HIDDEN or key == "status":
+        if key in _HIDDEN or (depth == 0 and key == "status"):
             continue
         label = _text(key.replace("_", " ").capitalize())
         if isinstance(value, dict) and depth < 3:

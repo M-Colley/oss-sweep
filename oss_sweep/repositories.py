@@ -141,6 +141,48 @@ def _decode(raw):
         raise ValueError("Repository file must be UTF-8 text") from None
 
 
+@contextmanager
+def exclusive_lock(lock_path, *, label='Repository registry'):
+    """Serialize writers on this host using a durable sidecar."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    acquired = False
+    try:
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        while not acquired:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except OSError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError(f"{label} is busy; try again after the other writer finishes") from None
+                time.sleep(min(0.05, remaining))
+        # Windows can lock byte zero beyond EOF. Only the lock owner may
+        # write the marker that older clients expect on subsequent opens.
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"\0")
+            handle.flush()
+        yield
+    finally:
+        try:
+            if acquired:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
 class RepositoryStore:
     def __init__(self, path):
         if not isinstance(path, (str, Path)) or not str(path):
@@ -148,46 +190,8 @@ class RepositoryStore:
         self.path = Path(path).resolve()
         self.lock_path = self.path.with_name("." + self.path.name + ".lock")
 
-    @contextmanager
     def _locked(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        handle = self.lock_path.open("a+b")
-        acquired = False
-        try:
-            deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
-            while not acquired:
-                try:
-                    handle.seek(0)
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                except OSError:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise ValueError("Repository registry is busy; try again after the other writer finishes") from None
-                    time.sleep(min(0.05, remaining))
-            # Windows can lock byte zero beyond EOF. Only the lock owner may
-            # write the marker that older clients expect on subsequent opens.
-            if handle.seek(0, os.SEEK_END) == 0:
-                handle.write(b"\0")
-                handle.flush()
-            yield
-        finally:
-            try:
-                if acquired:
-                    handle.seek(0)
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            finally:
-                handle.close()
+        return exclusive_lock(self.lock_path)
 
     def _read(self):
         try:

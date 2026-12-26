@@ -65,6 +65,22 @@ def _forms(identity):
     return review, evidence
 
 
+def clean_fixtures(evidence):
+    identity = evidence["identity"]
+    for platform, run in evidence["runs"].items():
+        run["clean_receipt"] = dict(
+            schema="oss-sweep-clean-run-v1",
+            platform=platform,
+            base=identity["base"],
+            head=identity["head"],
+            patch_sha256=identity["patch_sha256"],
+            run={k: v for k, v in run.items() if k != "artifact"},
+            logs_sha256=dict(before="a" * 64, after="b" * 64, suite="c" * 64),
+            fixtures={},
+            recipe_sha256="d" * 64,
+        )
+
+
 @unittest.skipUnless(shutil.which("git"), "Git is required for the local gate fixture")
 class GateCLITests(unittest.TestCase):
     @classmethod
@@ -226,16 +242,146 @@ class GateCLITests(unittest.TestCase):
         reserve = ["gate", "reserve", *records, "--external-count", 0]
         self.invoke(*reserve, code=2)
         enrollment = ["gate", "enroll", PROJECT, "--consent", "Maintainer request 17"]
-        self.assertEqual(self.invoke(*enrollment)["daily_limit"], 1)
+        self.assertEqual(self.invoke(*enrollment)["daily_limit"], 3)
         self.assertEqual(self.invoke("gate", "pause", PROJECT)["status"], "paused")
         self.invoke(*reserve, code=2)
         self.invoke(*enrollment)
         slot = self.invoke(*reserve)
-        self.assertEqual(slot["remaining"], 0)
+        self.assertEqual(slot["remaining"], 2)
         self.assertEqual(slot["draft"], checked["draft"])
         self.assertEqual(slot["publication"], "local_only")
         self.invoke(*reserve, code=2)
         self.model.assert_called_once()
+
+    def test_reviewed_submission_preview_and_exact_recorded_receipt(self):
+        # Real git and ledger. Only the GitHub transport is simulated.
+        remote = self.enterContext(
+            patch("oss_sweep.publication.PublisherGitHub")
+        ).return_value
+        remote.viewer_login.return_value = "Pat"
+        link = PROJECT + "/issues/2#issuecomment-81"
+        now = datetime.now(UTC).replace(microsecond=0)
+        expires = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        responses = {
+            "/repos/owner/project": dict(
+                id=11,
+                full_name="owner/project",
+                private=False,
+                archived=False,
+                disabled=False,
+                has_pull_requests=True,
+                pull_request_creation_policy="all",
+            ),
+            "/repos/owner/project/issues/comments/81": dict(
+                id=81,
+                html_url=link,
+                user=dict(type="User", login="Sam", id=23),
+                author_association="OWNER",
+                body=f"OSS Sweep consent v1 owner/project sweep-publication {expires}",
+            ),
+            "/repos/owner/project/issues/3": dict(
+                state="open",
+                html_url=PROJECT + "/issues/3",
+                updated_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                user=dict(type="User", login="Jo"),
+            ),
+            "/repos/owner/project/git/ref/heads/main": {"object": {"sha": self.base}},
+            "/repos/Pat/project/git/ref/heads/average": {"object": {"sha": self.head}},
+        }
+        remote.get.side_effect = responses.__getitem__
+        remote.get_with_link.return_value = ([], None)
+        remote.create_pull.return_value = dict(
+            number=15,
+            html_url=PROJECT + "/pull/15",
+            user=dict(login="Pat"),
+            head=dict(label="Pat:average", sha=self.head),
+            base=dict(ref="main", sha=self.base),
+            created_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        self.invoke("gate", "authorize", PROJECT, "--consent", link, code=2)
+        self.invoke("init", "--provider", "ollama", "--model", "synthetic")
+        authorization = self.invoke("gate", "authorize", PROJECT, "--consent", link)
+        self.assertEqual(
+            (authorization["daily_limit"], authorization["max_open"]), (3, 3)
+        )
+        folder = Path(self.invoke("gate", "prepare", *self.inputs)["templates"])
+        plan = json.loads(
+            (folder / "publication.example.json").read_text(encoding="utf-8")
+        )
+        self.model.return_value = providers.ProviderResult(
+            json.dumps(
+                {
+                    "verdict": "approve",
+                    "reason": "The test reproduces fractional averages.",
+                }
+            ),
+            45,
+            13,
+        )
+        audit = self.invoke("gate", "audit", *self.inputs)
+        review = json.loads(Path(audit["review"]).read_text(encoding="utf-8"))
+        _, evidence = _forms(plan["identity"])
+        plan.update(
+            branch="average",
+            base_branch="main",
+            title="Preserve means",
+            approved_body="Fix fractional averages.",
+            demand_url=PROJECT + "/issues/3",
+            impact="Users lost precision.",
+            project_policy="Read CONTRIBUTING.md",
+            owner_policy="Checked owner defaults",
+            policy_compliant=True,
+            independent_evidence_checked=True,
+            checked_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+        params = ["gate", "publish", *self.inputs]
+        for k, obj in (("review", review), ("evidence", evidence), ("plan", plan)):
+            path = folder / (k + ".json")
+            path.write_text(json.dumps(obj), encoding="utf-8")
+            params.extend(["--" + k, path])
+        report = self.invoke("gate", "check", *params[2:-2])
+        plan["verification_sha256"] = report["verification_sha256"]
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        # A reviewed plan cannot use hand-entered exits alone to publish.
+        self.invoke(*params, code=2)
+        clean_fixtures(evidence)
+        (folder / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+        report = self.invoke("gate", "check", *params[2:-2])
+        plan["verification_sha256"] = report["verification_sha256"]
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        mismatched = deepcopy(evidence)
+        mismatched["runs"]["windows"]["clean_receipt"]["recipe_sha256"] = "e" * 64
+        (folder / "evidence.json").write_text(json.dumps(mismatched), encoding="utf-8")
+        self.invoke("gate", "check", *params[2:-2], code=2)
+        (folder / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+        preview = self.invoke(*params)
+        self.assertEqual(preview["status"], "preview")
+        self.assertEqual(
+            Path(preview["draft"]).read_text(encoding="utf-8"), plan["approved_body"]
+        )
+        remote.create_pull.assert_not_called()
+        modified = dict(evidence, limitations="New limitations require approval.")
+        (folder / "evidence.json").write_text(json.dumps(modified), encoding="utf-8")
+        self.invoke(*params, "--submit", code=2)
+        remote.create_pull.assert_not_called()
+        (folder / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+        self.assertEqual(self.invoke(*params, "--submit")["url"], PROJECT + "/pull/15")
+        self.assertEqual(
+            self.invoke(*params, "--submit")["status"], "already_published"
+        )
+        remote.create_pull.assert_called_once_with(
+            "owner/project",
+            dict(
+                base="main",
+                head="Pat:average",
+                title=plan["title"],
+                body=plan["approved_body"],
+            ),
+        )
+        plan["identity"]["head"] = self.base
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        self.invoke(*params, "--submit", code=2)
+        remote.create_pull.assert_called_once()
 
     def test_rejects_noncommits_and_context_mismatches_before_inference(self):
         for head in (self.tag, self.base, "HEAD", self.head[:12]):

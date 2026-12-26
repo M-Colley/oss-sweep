@@ -1,6 +1,6 @@
 # Intervention alerts
 
-The monitor uses the active GitHub CLI account on github.com. It reads open pull requests authored by that account, including pull requests in forks and other owners' repositories. Run `gh auth status --hostname github.com` to check the account.
+The monitor uses the active GitHub CLI account on github.com. It checks that account's open pull requests and recently updated merged pull requests, including forks and other owners' repositories. Use `--skip-merged` to check open PRs only. Run `gh auth status --hostname github.com` to check the account.
 
 ```console
 python -m oss_sweep monitor --desktop --inbox PR-Inbox.html
@@ -10,7 +10,29 @@ python -m oss_sweep alerts --all
 
 The local inbox receives new alerts by default. Add `--desktop` to display one popup with a summary of new pull request alerts. Windows uses a native popup in your signed in desktop session. Linux uses `notify-send` in a desktop session. Run a scheduled command as the signed in desktop user and give it the same `--state-dir` as the inbox command. Delivery failures leave the alerts in the inbox. The inbox includes links to the relevant pull request or checks page.
 
-The monitor reports requested changes, merge conflicts, failed checks on the current head commit, and recent unanswered comments from repository owners, members, or collaborators. A maintainer comment may need inspection to determine whether it asks for a change. The monitor considers top level discussion and submitted comment reviews from the last 14 days. Your later reply clears the discussion alert. Alerts apply to ready-for-review pull requests by default. Pass `--include-drafts` to check drafts for the same conditions. While a pull request is a draft, a draft-inclusive scan re-evaluates its alerts. Pending checks, ordinary requests for review, bot comments, and unresolved mergeability computations produce no new alerts. GitHub may continue to report a check rollup as pending while individual checks complete.
+## Review requests
+
+The monitor reports formal change requests, merge conflicts, failed checks on the current head commit and recent unanswered feedback from repository owners, members and collaborators. The discussion check covers the last 14 days. It considers top-level comments, submitted comment reviews and the last comment on each of the five most recent review threads. Older threads can fall outside this window.
+
+An author reply clears earlier top-level feedback. A later approval clears earlier discussion by that reviewer. Resolved or outdated threads and inline threads whose last reply is yours stay quiet. A new commit alone leaves substantive questions visible. The monitor recognizes simple English requests to change draft status or refresh a branch. It checks current draft state or a newer commit timestamp before suppressing those requests. Compound requests may still need inspection. GitHub's formal changes-requested decision remains authoritative.
+
+Ready-for-review PRs are checked by default. Pass `--include-drafts` to re-evaluate drafts too. Pending checks, ordinary requests for review, bot comments and unresolved mergeability computations produce no new alerts. GitHub may continue to report a check rollup as pending while individual checks complete.
+
+Matching comments from the same reviewer in the same project appear as one group with a count and PR numbers. The popup groups new alerts. The HTML report groups active alerts and links to each PR. Each PR still resolves separately. The monitor compares hashes of case-folded text with whitespace normalized. It keeps raw comment text out of the database, report and popup.
+
+## After merge
+
+The monitor checks recently updated merges for possible regressions and linked reverts. It looks for English regression terms in maintainer comments after merge and for same-project revert PRs or commits that name the original PR. A linked open revert indicates a proposal. Inspect the linked history before drawing conclusions. A report can be a false positive, and changes without a matching recent timeline entry can go undetected.
+
+Each run can read four additional pages of 25 merged PRs, ordered by latest update. The first page always checks the newest updates. A separate account-specific cursor resumes earlier pages. The monitor considers up to 12 matching timeline events per PR from the last 30 days. `merged_checked` and `merged_complete` describe this pass. Account or transport failures can defer this check. A single missing check on an open PR leaves merged coverage intact. When account lookup fails, the inbox displays a sign-in notice and hides stored PR links. Both passes share the existing time limit.
+
+Post-merge alerts stay active across open inventory scans, window expiry and restarts. Inspect `alerts` for the event ID, then acknowledge that ID locally. This preserves the history, suppresses the same event on later scans and leaves unrelated alerts alone. The HTML report refreshes during the next scan. Use the same state directory as the scheduled task. Replace `123` with the local alert ID.
+
+```console
+python -m oss_sweep alerts --acknowledge 123
+```
+
+## Scan progress
 
 The monitor requests up to 50 PRs per page and 10 pages per run by default. A GitHub 502 or 504 response halves the page size at the saved cursor, down to 12. The monitor stops on authentication or quota errors. Use `--max-pages 200` for a large inventory. The time limit reaches 20 minutes at 100 pages. The monitor starts with the most recently created pull requests in each cycle and saves its position after every page. Repeating a run with the same mode continues from the saved position. Switching `--include-drafts` on or off starts a new cycle. New or changed conditions can take up to a full cycle to surface. An empty or quiet run produces no popup.
 
@@ -18,7 +40,7 @@ The monitor requests up to 50 PRs per page and 10 pages per run by default. A Gi
 
 An active condition produces one alert until it clears or its identity changes. A failed status on a new commit qualifies as a new event. A rerun of checks on the same commit can pass through pending without repeating the alert. Each maintainer comment produces at most one alert. Use `alerts --all` for resolved events. All alert history and progress stay in `alerts.sqlite3` under the state directory.
 
-The monitor finishes each page's GitHub requests before opening a write transaction. It saves the alerts and the page position together. A failed transaction leaves the page available for retry. Local workers can record alerts during network requests.
+The monitor finishes each page's GitHub requests before opening a write transaction. It saves the alerts and the page position together. A failed transaction leaves the page available for retry. Local workers can record alerts during network requests. Checkpoints older than seven days restart from the first page. Existing databases retain prior alerts and resume positions when upgraded.
 
 Run `python scripts/benchmark-monitor.py --prs 4200 --repeats 3` from a source checkout to measure local database connections, process CPU time and elapsed time. The script uses simulated GitHub responses and a temporary database. It excludes network requests, inbox rendering and desktop delivery. Measuring energy requires a separate power meter.
 
