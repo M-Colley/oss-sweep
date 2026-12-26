@@ -510,6 +510,30 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(sum(result["summary"].values()), 1)
         self.assertNotIn("warnings", result)
 
+    def test_pending_counts_commit_statuses(self):
+        commit_statuses = [
+            {"context": f"ci/circleci: {job}", "state": state}
+            for job, state in (
+                ("correctness-linux-py312", "pending"),
+                ("correctness-linux-py39", "pending"),
+                ("correctness-windows-py312", "pending"),
+                ("timing-linux-py312", "pending"),
+                ("lint-black", "success"),
+            )
+        ]
+        result = report(FakeGitHub(head_statuses=commit_statuses))
+        self.assertEqual(result["pending"], 4)
+        self.assertEqual(result["failing"], [])
+
+        fake = FakeGitHub(
+            head_runs=[run(commit_statuses[0]["context"], None, status="queued")],
+            head_statuses=[
+                *commit_statuses,
+                {"context": commit_statuses[0]["context"].upper(), "state": "pending"},
+            ],
+        )
+        self.assertEqual(report(fake)["pending"], 5)
+
 
 class TruncationTests(unittest.TestCase):
     def check(self, slug, level, count):

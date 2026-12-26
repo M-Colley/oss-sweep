@@ -696,9 +696,8 @@ def triage_pr(repo, number, fetch, *, peer_prs=0, shared_fetch=None):
     changed, unknown = _diff(fetch, repo, number, warnings)
     head_runs = _check_runs(fetch, repo, head, warnings)
     failing_runs = _completed(head_runs, FAILING_CONCLUSIONS)
-    failing_statuses = _completed(
-        _statuses(fetch, repo, head, warnings), FAILING_CONCLUSIONS
-    )
+    head_statuses = _statuses(fetch, repo, head, warnings)
+    failing_statuses = _completed(head_statuses, FAILING_CONCLUSIONS)
     base_sha, run_base, status_base = _base_lookup(
         shared_fetch,
         repo,
@@ -763,12 +762,18 @@ def triage_pr(repo, number, fetch, *, peer_prs=0, shared_fetch=None):
                 }
             )
     failing.sort(key=lambda entry: (entry["kind"], entry["name"]))
+    pending_runs = sum(run.get("status") != "completed" for run in head_runs)
+    pending_contexts = {
+        status["name"].casefold()
+        for status in head_statuses
+        if status["status"] == "queued" and isinstance(status["name"], str)
+    }
     report = {
         "pr": sanitize(pr.get("html_url"), 500)
         or f"https://github.com/{repo}/pull/{number}",
         "head": head,
         "base": {"ref": sanitize(base_ref), "sha": base_sha},
-        "pending": sum(1 for run in head_runs if run.get("status") != "completed"),
+        "pending": pending_runs + len(pending_contexts),
         "failing": failing,
         "workflow_attention": _workflow_attention(fetch, repo, number, pr, warnings),
         "summary": {
