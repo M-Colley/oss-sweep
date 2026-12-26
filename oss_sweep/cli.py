@@ -249,6 +249,8 @@ def _review(args, config, state, result_sink=None, queued_task=None, *, audit=No
                   "reservation_id": reservation, "reserved_tokens": reserved_tokens,
                   "reserved_microusd": reserved_cost}
     try:
+        if audit:
+            nonce = gate.Gate(state).begin_audit(audit[0], prompt)
         options = {"system_prompt": system} if audit else {}
         result = providers.complete(settings, prompt, maximum_output, **options)
     except providers.ProviderError as failure:
@@ -264,7 +266,8 @@ def _review(args, config, state, result_sink=None, queued_task=None, *, audit=No
             usage["retry_after_seconds"] = failure.retry_after_seconds
         usage.update(provenance)
         if audit:
-            _emit(gate.save_audit(state, audit[0], "", usage, str(failure)), sys.stderr)
+            _emit(gate.save_audit(state, audit[0], "", usage, str(failure),
+                                  payload=prompt, nonce=nonce), sys.stderr)
             return 2
         return _save_result(state, task, "", route, usage, str(failure), result_sink=result_sink)
     except (Exception, KeyboardInterrupt):
@@ -275,7 +278,7 @@ def _review(args, config, state, result_sink=None, queued_task=None, *, audit=No
     usage.update(provenance)
     usage["overrun"] = usage["total_tokens"] > reserved_tokens or usage["microusd"] > reserved_cost
     if audit:
-        event = gate.save_audit(state, audit[0], result.text, usage)
+        event = gate.save_audit(state, audit[0], result.text, usage, payload=prompt, nonce=nonce)
         _emit(event)
         return 0 if event.get("verdict") == "approve" else 3
     return _save_result(state, task, result.text, route, usage, result_sink=result_sink)
@@ -1449,6 +1452,12 @@ def main(argv=None, *, managed_launcher=None):
             return 2 if result["incomplete_results"] else 0
         planning = args.command in ("gate", "bundle", "issues", "prepare", "export-task", "import-result", "enqueue", *_UPGRADE_COMMANDS)
         using_default_limits = planning and not config_path.is_file()
+        if args.command == "gate" and using_default_limits:
+            live = (args.action in ("authorize", "publish")
+                    or (args.action == "issue" and not args.offline and not args.template)
+                    or (args.action == "permissions" and args.verify))
+            if live:
+                raise ValueError(f"Missing operator policy at {config_path}. Check --config or run init")
         if not config_path.is_file() and not planning:
             raise ValueError(f"No configuration at {config_path}. Start with: python -m oss_sweep init")
         config = tomllib.loads(DEFAULT_CONFIG) if using_default_limits else load_config(config_path)

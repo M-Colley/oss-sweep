@@ -42,7 +42,7 @@ Before a PR or maintainer handoff, use a separate reviewer when available within
 
 When the task includes contributions, PR review or publication, read [references/pull-requests.md](references/pull-requests.md). It covers labels, upstream sequencing, test maintenance, independent review, domain expertise, a concise PR description, and follow-up on revisions, merge conflicts, failing checks and review comments.
 
-For coordinated campaigns, require verified maintainer consent, user demand, policy checks and independently checked evidence. Only the trusted coordinator may submit through `gate publish --submit` after preview. Follow [the publication procedure](references/workflows.md). Workers must never post directly.
+For new agent discoveries, default to an attributed issue before a PR. Reuse existing issues. Follow stricter project rules and wait for an invitation unless a verified automatic-fix grant covers this report. For coordinated campaigns, require verified maintainer consent, user demand, policy checks and independently checked evidence. Only the trusted coordinator may submit through `gate publish --submit` after preview. Follow [the publication procedure](references/workflows.md). Workers must never post directly.
 
 An instruction to create a PR authorizes that scoped publication; do not ask for the same permission again. Without publication authority, finish the local change/proposal and PR draft. Follow the requested PR state and repository policy; keep blocked work visibly dependent or draft. Creating labels, merging, releasing and bulk closing issues require their own scope.
 

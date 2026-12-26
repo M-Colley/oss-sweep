@@ -61,6 +61,8 @@ python -m unittest discover -s tests -p test_gate.py -v
 
 - `fleet` assigns each project to one numbered PC. Workers reuse verified Git blobs and [offline bundles](BUNDLE.md) from existing GitHub, GitLab or Codeberg checkouts.
 - [`supervise`](RECOVERY.md) runs bounded batches, waits for allowance resets and isolates uncertain calls after a restart. Use Task Scheduler or a systemd timer to invoke it periodically.
+- [`gate permissions --verify` and `gate issue`](PUBLICATION.md) show current grants and preview an attributed bug report. Reuse an existing issue before filing one. An agent discovery needs a maintainer invitation or explicit prior permission for automatic fixes.
+- [Clean verification](CLEAN_RUN.md) runs approved Python checks in fresh processes on disposable test hosts. Publication requires the coordinator's latest blind audit and matching Linux and Windows receipts.
 - `gate prepare` exports a blind review packet. `gate audit` requests a fresh, budgeted review. `gate check` validates supplied evidence, including a maintainer's design agreement for a feature, and produces a local PR draft.
 - [`gate authorize` and `gate publish`](PUBLICATION.md) check project consent, issue demand, the reviewed branch revisions and live GitHub activity. Preview first. Only the trusted coordinator's explicit `--submit` creates a PR. Use `gate reconcile` after a timeout and `gate pause` to withdraw permission.
 - [Performance evidence](PERFORMANCE.md) reports paired results and tradeoffs. Publication verifies the fixture hash and regenerates the measurement table.

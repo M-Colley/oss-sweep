@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import json
 import tempfile
 import threading
 import unittest
@@ -11,6 +12,8 @@ from unittest.mock import patch
 from oss_sweep.gate import Gate
 from oss_sweep.github import GitHubError
 from oss_sweep.publication import Authority
+from oss_sweep.gate import save_audit, verification_digest
+from test_gate import _forms, clean_fixtures
 
 PROJECT = "https://github.com/acme/demo"
 CONSENT = PROJECT + "/issues/1#issuecomment-81"
@@ -39,6 +42,25 @@ def proposal(i=1):
         approved_body="Restores the last row.",
         checked_at="2026-12-24T11:58:00Z",
     )
+
+
+def audited(state, plan):
+    identity = plan["identity"]
+    payload = json.dumps({"identity": identity, "task": {"kind": "fix"}})
+    nonce = Gate(state).begin_audit(identity, payload)
+    review = save_audit(
+        state,
+        identity,
+        '{"verdict":"approve","reason":"Verified the pinned change."}',
+        {"reservation_id": nonce},
+        payload=payload,
+        nonce=nonce,
+    )
+    review.pop("review")
+    _, evidence = _forms(identity)
+    clean_fixtures(evidence)
+    plan["verification_sha256"] = verification_digest(review, evidence)
+    return payload, review, {"kind": "fix"}, evidence
 
 
 class Remote:
@@ -127,7 +149,42 @@ class PublicationTests(unittest.TestCase):
         self.authority.authorize(PROJECT, CONSENT, limit=10, max_open=1)
 
     def publish(self, i=1, submit=True):
-        return self.authority.publish(proposal(i), issue=i + 1, submit=submit)
+        plan = proposal(i)
+        return self.authority.publish(
+            plan,
+            issue=i + 1,
+            submit=submit,
+            audit=audited(self.state, plan),
+            change_type="fix",
+        )
+
+    def test_reviewed_issue_cannot_be_substituted_by_a_caller(self):
+        plan = proposal()
+        payload, review, task, evidence = audited(self.state, plan)
+        with self.assertRaisesRegex(ValueError, "issue"):
+            self.authority.publish(
+                plan,
+                submit=True,
+                change_type="fix",
+                audit=(payload, review, dict(task, issue={"number": 99}), evidence),
+            )
+        self.assertEqual(self.remote.sends, 0)
+
+    def test_no_submission_without_a_clean_audit(self):
+        with self.assertRaisesRegex(ValueError, "audit"):
+            self.authority.publish(proposal(), issue=2, submit=True)
+        self.assertEqual(self.remote.sends, 0)
+
+    def test_default_three_open_and_three_per_day(self):
+        self.authority.authorize(PROJECT, CONSENT)
+        for i in range(1, 4):
+            self.assertEqual(self.publish(i)["status"], "published")
+        with self.assertRaisesRegex(ValueError, "Open pull"):
+            self.publish(4)
+        self.remote.items[0]["state"] = "closed"
+        with self.assertRaisesRegex(ValueError, "Daily"):
+            self.publish(4)
+        self.assertEqual(self.remote.sends, 3)
 
     def test_one_slot_left_across_twenty_coordinator_calls(self):
         for i in range(101, 110):

@@ -86,7 +86,7 @@ The author implements one focused change in an authorized checkout at the pinned
 python -m oss_sweep gate prepare task.json --checkout ./project --head HEAD_SHA
 ```
 
-This exports `review.txt`, `review.example.json` and `evidence.example.json`. Copy the forms to new files before editing them. For an external reviewer, use a fresh session and record the reviewer's distinct public ID, verdict and reason in `review.json`. Alternatively, request a separate inference under the configured budget.
+This exports `review.txt`, `review.example.json` and `evidence.example.json`. Copy the forms to new files before editing them. For an external reviewer, use a fresh session and record the reviewer's distinct public ID, verdict and reason in `review.json`. Manual reviews support local drafts. For publication, request a separate inference under the configured budget.
 
 ```sh
 python -m oss_sweep gate audit task.json --checkout ./project --head HEAD_SHA --dry-run
@@ -99,6 +99,8 @@ Use the printed review path in place of `review.json`. The audit caps output at 
 
 Run the same regression against the base and patched commit in isolated Linux and Windows environments. If the test is new, supply the same test fixture to the base. Confirm the failure describes the reported behavior. A missing test module or broken setup invalidates the comparison. Run the relevant suite on the head. Keep provider credentials and personal directories out of the test environments.
 
+Use the [clean verification runner](CLEAN_RUN.md) on both hosts.
+
 Fill `evidence.json` with distinct before and after behavior, the change, related work, limitations and the author ID. Set `deduplicated` after checking current work. Set `change_type` to `fix` or `feature`. A feature needs `design_agreement`, the URL of the issue or issue comment where a maintainer agreed on the design. The gate rejects `fix` for an issue with a feature, enhancement, proposal, suggestion or wishlist label. For a feature it checks with `GITHUB_TOKEN` or `GH_TOKEN` that the agreement's author is an owner, member or collaborator of the repository and a different account from the token's. For each platform record the environment, exact commands, observed failure, artifact location and integer exit codes. The regression must fail on the base and pass on the head. The head suite must pass.
 
 ```sh
@@ -109,7 +111,11 @@ The gate checks the task's source hashes against Git and binds the forms to the 
 
 ## 6. Preview one verified submission
 
-Use [one trusted publication coordinator](PUBLICATION.md). Verify the project's standalone consent comment with `gate authorize URL --consent COMMENT_URL --limit 1 --max-open 1`. Complete `publication.example.json` from `gate prepare` with the verified demand, operator policy checks and approved title and body. After inspecting the output of `gate check`, copy `verification_sha256` into the plan. Run `gate publish` with the same arguments as `gate check` and add `--plan plan.json`. Inspect the preview. Only an authorized operator can repeat it with `--submit`. The coordinator checks live GitHub counts, including drafts and closed PRs. Use `gate reconcile URL` after an uncertain write. Use `gate pause URL` to revoke a grant. Local `gate reserve` and advisory `pr-limit` checks cannot authorize publication.
+Use [one trusted publication coordinator](PUBLICATION.md). Verify the project's standalone consent comment with `gate authorize URL --consent COMMENT_URL --limit 3 --max-open 3`. For a bug discovered by an agent, reuse an existing report or start with an issue. Follow the reporting channel chosen by maintainers. Avoid duplicate posts, sensitive reports and projects that prohibit automation. Use `gate permissions --verify` to check the scope. Prepare a report with `--json gate issue --template` and preview it with `--json gate issue --report REPORT.json`. Include the automatic disclosure `An AI agent found this bug.` once in both the issue and the PR. Only an authorized operator can use `--submit`. A `sweep-issues` grant covers issue filing. Normally wait for a specific maintainer request before a PR. A verified `sweep-auto-fixes` grant can cover both steps for the same unchanged, open coordinator report without subsequent discussion. Always follow stricter maintainer instructions. Limit new reports to one per repository per UTC day. Use `gate reconcile-issue URL` after a timeout.
+
+Before publication use `gate audit` on the coordinator. Keep the latest unedited approval. Manual reviews support local drafts. Run `python -m oss_sweep.clean_run` with a reviewed recipe on separate disposable Linux and Windows hosts. Require fresh processes without credentials. Attach the complete receipt under `runs.<platform>.clean_receipt` and inspect the logs. The command requires an explicit `--trusted` flag. Never run project code on the coordinator.
+
+Complete `publication.example.json` from `gate prepare` with the verified demand, operator policy checks and approved title and body. After inspecting the output of `gate check`, copy `verification_sha256` into the plan. Run `gate publish` with the same arguments as `gate check` and add `--plan plan.json`. Inspect the preview. Only an authorized operator can repeat it with `--submit`. The coordinator checks live GitHub counts, including drafts and closed PRs. Use `gate reconcile URL` after an uncertain write. Use `gate pause URL` to revoke a grant. Local `gate reserve` and advisory `pr-limit` checks cannot authorize publication.
 
 For performance tasks, use [paired benchmarks](PERFORMANCE.md). Require passing correctness tests on both revisions. Pass `--input FIXTURE` when publishing and include `{{performance_table}}` once in the approved body.
 

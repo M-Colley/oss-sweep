@@ -65,6 +65,22 @@ def _forms(identity):
     return review, evidence
 
 
+def clean_fixtures(evidence):
+    identity = evidence["identity"]
+    for platform, run in evidence["runs"].items():
+        run["clean_receipt"] = dict(
+            schema="oss-sweep-clean-run-v1",
+            platform=platform,
+            base=identity["base"],
+            head=identity["head"],
+            patch_sha256=identity["patch_sha256"],
+            run={k: v for k, v in run.items() if k != "artifact"},
+            logs_sha256=dict(before="a" * 64, after="b" * 64, suite="c" * 64),
+            fixtures={},
+            recipe_sha256="d" * 64,
+        )
+
+
 @unittest.skipUnless(shutil.which("git"), "Git is required for the local gate fixture")
 class GateCLITests(unittest.TestCase):
     @classmethod
@@ -226,12 +242,12 @@ class GateCLITests(unittest.TestCase):
         reserve = ["gate", "reserve", *records, "--external-count", 0]
         self.invoke(*reserve, code=2)
         enrollment = ["gate", "enroll", PROJECT, "--consent", "Maintainer request 17"]
-        self.assertEqual(self.invoke(*enrollment)["daily_limit"], 1)
+        self.assertEqual(self.invoke(*enrollment)["daily_limit"], 3)
         self.assertEqual(self.invoke("gate", "pause", PROJECT)["status"], "paused")
         self.invoke(*reserve, code=2)
         self.invoke(*enrollment)
         slot = self.invoke(*reserve)
-        self.assertEqual(slot["remaining"], 0)
+        self.assertEqual(slot["remaining"], 2)
         self.assertEqual(slot["draft"], checked["draft"])
         self.assertEqual(slot["publication"], "local_only")
         self.invoke(*reserve, code=2)
@@ -282,12 +298,29 @@ class GateCLITests(unittest.TestCase):
             base=dict(ref="main", sha=self.base),
             created_at=now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         )
-        self.invoke("gate", "authorize", PROJECT, "--consent", link)
+        self.invoke("gate", "authorize", PROJECT, "--consent", link, code=2)
+        self.invoke("init", "--provider", "ollama", "--model", "synthetic")
+        authorization = self.invoke("gate", "authorize", PROJECT, "--consent", link)
+        self.assertEqual(
+            (authorization["daily_limit"], authorization["max_open"]), (3, 3)
+        )
         folder = Path(self.invoke("gate", "prepare", *self.inputs)["templates"])
         plan = json.loads(
             (folder / "publication.example.json").read_text(encoding="utf-8")
         )
-        review, evidence = _forms(plan["identity"])
+        self.model.return_value = providers.ProviderResult(
+            json.dumps(
+                {
+                    "verdict": "approve",
+                    "reason": "The test reproduces fractional averages.",
+                }
+            ),
+            45,
+            13,
+        )
+        audit = self.invoke("gate", "audit", *self.inputs)
+        review = json.loads(Path(audit["review"]).read_text(encoding="utf-8"))
+        _, evidence = _forms(plan["identity"])
         plan.update(
             branch="average",
             base_branch="main",
@@ -309,6 +342,18 @@ class GateCLITests(unittest.TestCase):
         report = self.invoke("gate", "check", *params[2:-2])
         plan["verification_sha256"] = report["verification_sha256"]
         path.write_text(json.dumps(plan), encoding="utf-8")
+        # A reviewed plan cannot use hand-entered exits alone to publish.
+        self.invoke(*params, code=2)
+        clean_fixtures(evidence)
+        (folder / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
+        report = self.invoke("gate", "check", *params[2:-2])
+        plan["verification_sha256"] = report["verification_sha256"]
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        mismatched = deepcopy(evidence)
+        mismatched["runs"]["windows"]["clean_receipt"]["recipe_sha256"] = "e" * 64
+        (folder / "evidence.json").write_text(json.dumps(mismatched), encoding="utf-8")
+        self.invoke("gate", "check", *params[2:-2], code=2)
+        (folder / "evidence.json").write_text(json.dumps(evidence), encoding="utf-8")
         preview = self.invoke(*params)
         self.assertEqual(preview["status"], "preview")
         self.assertEqual(

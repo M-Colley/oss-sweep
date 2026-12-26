@@ -10,7 +10,19 @@ import sqlite3
 from urllib.parse import quote
 
 from .config import issue_exclusions
-from .gate import _text, parse_object, project_url
+from .gate import (
+    CONSENT_SCOPES,
+    DAILY_ISSUE_LIMIT,
+    DEFAULT_PR_LIMIT,
+    Gate,
+    check_clean_runs,
+    draft,
+    verify_design,
+    verification_digest,
+    _text,
+    parse_object,
+    project_url,
+)
 from .github import (
     GitHubClient,
     GitHubError,
@@ -21,9 +33,29 @@ from .github import (
 )
 from .repositories import exclusive_lock, normalize_repository_exclusion
 
+DISCLOSURE = "An AI agent found this bug."
+
+
+def report_digest(data):
+    title, body = data.get("title"), data.get("body")
+    if not isinstance(title, str) or not isinstance(body, str):
+        raise GitHubError("Incomplete report on GitHub")
+    return sha256((title + "\0" + body.replace("\r\n", "\n")).encode()).hexdigest()
+
+
+def _attributed(body, url):
+    if DISCLOSURE in body:
+        raise ValueError(
+            "The coordinator inserts the discovery disclosure automatically"
+        )
+    return f"{DISCLOSURE} See {url}.\n\n{body}"
+
 
 class PublisherGitHub(GitHubClient):
-    """The only write operation. Never retry a submission at the transport layer."""
+    """Never retry a submission at the transport layer."""
+
+    def create_issue(self, repo, data):
+        return self._request_json(f"/repos/{repo}/issues", payload=data)
 
     def create_pull(self, repo, data):
         return self._request_json(f"/repos/{repo}/pulls", payload=data)
@@ -55,6 +87,7 @@ def plan_template(identity):
         title="",
         approved_body="",
         demand_url="",
+        agent_discovered=False,
         impact="",
         project_policy="",
         owner_policy="",
@@ -105,7 +138,7 @@ def _utc(stamp):
     return datetime.fromisoformat(_issue_date(stamp, "UTC timestamp"))
 
 
-def _metadata(api, repo):
+def _metadata(api, repo, *, issues=False):
     meta = api.get(f"/repos/{repo}")
     if (
         str(meta.get("full_name")).lower() != repo
@@ -116,6 +149,8 @@ def _metadata(api, repo):
             "Verify the current public project and its pull request settings"
         )
     rule = meta.get("pull_request_creation_policy")
+    if issues and meta.get("has_issues") is not True:
+        raise ValueError("Check that the project accepts issues")
     if rule != "all" and not (
         rule == "collaborators_only"
         and isinstance(meta.get("permissions"), dict)
@@ -143,14 +178,15 @@ def _comment(api, repo, url, account):
     return item
 
 
-def _witness(api, repo, url, account, now):
+def _witness(api, repo, url, account, now, *, scope="sweep-publication"):
     item = _comment(api, repo, url, account)
     parts = str(item.get("body")).strip().split(" ")
     if (
         len(parts) != 7
         or parts[:4] != ["OSS", "Sweep", "consent", "v1"]
         or parts[4].lower() != repo
-        or parts[5] != "sweep-publication"
+        or scope not in CONSENT_SCOPES
+        or parts[5] != scope
         or _utc(parts[6]) <= now
     ):
         raise ValueError("Missing, expired or out-of-scope publication consent")
@@ -245,56 +281,109 @@ class Authority:
             db.execute("BEGIN IMMEDIATE")
             yield db
 
-    def authorize(self, project, url, *, limit=1, max_open=1):
+    def authorize(
+        self,
+        project,
+        url,
+        *,
+        limit=DEFAULT_PR_LIMIT,
+        max_open=DEFAULT_PR_LIMIT,
+        scope="sweep-publication",
+    ):
         repo = _repo(project)
         project = project_url(project)
         self._check(repo)
+        if scope not in CONSENT_SCOPES:
+            raise ValueError("Unsupported consent scope")
+        issues = scope != "sweep-publication"
+        issue_only = scope == "sweep-issues"
         if any(type(n) is not int or not 1 <= n <= 10 for n in (limit, max_open)):
             raise ValueError("Daily and outstanding limits must be 1 to 10")
         with self._lock(project):
             account = self.api.viewer_login()
-            rid = _metadata(self.api, repo)
-            witness, expires = _witness(self.api, repo, url, account, self._time())
+            rid = _metadata(self.api, repo, issues=issues)
+            witness, expires = _witness(
+                self.api, repo, url, account, self._time(), scope=scope
+            )
             with self._db() as db:
+                self._check(repo)
                 if db.execute("SELECT 1 FROM revoked WHERE url=?", (url,)).fetchone():
                     raise ValueError(
                         "Revoked evidence requires a new maintainer comment"
                     )
-                old = db.execute(
-                    "SELECT * FROM authorizations WHERE project=?", (project,)
-                ).fetchone()
-                if old and (
-                    old["repository_id"] != rid
-                    or old["publisher"].lower() != account.lower()
-                ):
-                    raise ValueError(
-                        "Repository or publisher changed. Pause and reconcile first"
+                old_grants = db.execute(
+                    """SELECT project,repository_id,publisher,url,witness,expires,scope
+                         FROM authorizations WHERE project=? OR repository_id=?
+                       UNION ALL
+                       SELECT project,repository_id,publisher,url,witness,expires,'sweep-issues'
+                         FROM issue_grants WHERE project=? OR repository_id=?""",
+                    (project, rid, project, rid),
+                ).fetchall()
+                for old in old_grants:
+                    if (
+                        old["project"] != project
+                        or old["repository_id"] != rid
+                        or old["publisher"].lower() != account.lower()
+                    ):
+                        raise ValueError(
+                            "Repository or publisher changed. Pause and reconcile first"
+                        )
+                    if old["url"].lower() == url.lower():
+                        if (
+                            old["witness"] != witness
+                            or old["expires"] != expires
+                            or old["scope"] != scope
+                        ):
+                            raise ValueError(
+                                "Changed terms require a fresh consent comment"
+                            )
+                    elif (
+                        old["scope"] == "sweep-issues"
+                    ) == issue_only or "sweep-auto-fixes" in {old["scope"], scope}:
+                        db.execute(
+                            "INSERT OR IGNORE INTO revoked VALUES(?)", (old["url"],)
+                        )
+                        if old["scope"] == "sweep-auto-fixes" and issue_only:
+                            db.execute(
+                                "DELETE FROM authorizations WHERE project=?", (project,)
+                            )
+                            db.execute("DELETE FROM policy WHERE project=?", (project,))
+                        if old["scope"] == "sweep-issues":
+                            db.execute(
+                                "DELETE FROM issue_grants WHERE project=?", (project,)
+                            )
+                record = (project, rid, account, url, witness, expires)
+                if issue_only:
+                    db.execute(
+                        "INSERT OR REPLACE INTO issue_grants VALUES(?,?,?,?,?,?)",
+                        record,
                     )
-                if (
-                    old
-                    and old["url"].lower() == url.lower()
-                    and (old["witness"] != witness or old["expires"] != expires)
-                ):
-                    raise ValueError("Changed terms require a fresh consent comment")
-                if old and old["url"].lower() != url.lower():
-                    db.execute("INSERT OR IGNORE INTO revoked VALUES(?)", (old["url"],))
-                db.execute(
-                    "INSERT OR REPLACE INTO policy VALUES(?,?,?)", (project, url, limit)
-                )
-                db.execute(
-                    """INSERT INTO authorizations VALUES(?,?,?,?,?,?,?)
-                              ON CONFLICT(project) DO UPDATE SET url=excluded.url,
-                              witness=excluded.witness,expires=excluded.expires,max_open=excluded.max_open""",
-                    (project, rid, account, url, witness, expires, max_open),
-                )
-        return dict(
+                    db.execute(
+                        "DELETE FROM policy WHERE project=? AND cap=0", (project,)
+                    )
+                else:
+                    db.execute(
+                        "INSERT OR REPLACE INTO policy VALUES(?,?,?)",
+                        (project, url, limit),
+                    )
+                    db.execute(
+                        """INSERT OR REPLACE INTO authorizations
+                           (project,repository_id,publisher,url,witness,expires,max_open,scope)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                        (*record, max_open, scope),
+                    )
+        result = dict(
             status="authorized",
             project=project,
             account=account,
             expires=expires,
-            daily_limit=limit,
-            max_open=max_open,
+            scope=scope,
         )
+        if not issue_only:
+            result.update(daily_limit=limit, max_open=max_open)
+        if issues:
+            result["daily_issue_limit"] = DAILY_ISSUE_LIMIT
+        return result
 
     def _grant(self, db, project):
         row = db.execute(
@@ -306,7 +395,7 @@ class Authority:
             raise ValueError("Project paused or missing a current gate authorization")
         return row
 
-    def _demand(self, repo, plan, issue, account):
+    def _demand(self, repo, plan, issue, account, grant, change_type):
         if (
             plan.get("policy_compliant") is not True
             or plan.get("independent_evidence_checked") is not True
@@ -337,6 +426,17 @@ class Authority:
             raise ValueError("Demand requires an open upstream issue")
         if _utc(src.get("updated_at")) > _utc(plan["checked_at"]):
             raise ValueError("Issue discussion changed. Review it and refresh the plan")
+        with self._db() as db:
+            receipt = db.execute(
+                "SELECT * FROM bug_reports WHERE project=? AND number=?",
+                (grant["project"], number),
+            ).fetchone()
+        if receipt and (
+            receipt["repository_id"] != grant["repository_id"]
+            or receipt["publisher"].lower() != account.lower()
+            or _user(src) != account.lower()
+        ):
+            raise ValueError("Issue identity differs from the original report")
         if comment:
             request = _comment(self.api, repo, url, account)
             expected = f"OSS Sweep request v1 {repo}#{number}"
@@ -344,11 +444,37 @@ class Authority:
                 raise ValueError(
                     f"Require the maintainer's explicit invitation: {expected}"
                 )
+        elif receipt:
+            if (
+                grant["scope"] != "sweep-auto-fixes"
+                or receipt["scope"] != grant["scope"]
+                or receipt["consent"] != grant["url"]
+                or change_type != "fix"
+                or receipt["revision"] != plan["identity"]["base"]
+                or receipt["digest"] != report_digest(src)
+                or type(src.get("comments")) is not int
+                or src["comments"] != 0
+                or src.get("updated_at") != receipt["updated"]
+                or src.get("created_at") != receipt["updated"]
+                or src["user"].get("type") != "User"
+            ):
+                raise ValueError(
+                    "Review this report and obtain a specific maintainer invitation"
+                )
         elif _user(src) == account.lower() or src["user"].get("type") != "User":
             raise ValueError(
                 "The publisher cannot supply their own demand. Link a maintainer response"
             )
-        return number
+        body = plan["approved_body"]
+        if type(plan.get("agent_discovered", False)) is not bool:
+            raise ValueError("agent_discovered must be a boolean")
+        if (
+            receipt
+            or plan.get("agent_discovered")
+            or str(src.get("body")).lstrip().startswith(DISCLOSURE)
+        ):
+            body = _attributed(body, url.split("#")[0])
+        return number, body
 
     def _branches(self, repo, account, plan):
         owner, name = repo.split("/")
@@ -395,10 +521,36 @@ class Authority:
         )
         return dict(status="published", url=url, day_utc=created, head=row["head"])
 
-    def publish(self, plan, *, issue=None, submit=False):
+    def _no_pending(self, db, project):
+        if db.execute(
+            "SELECT 1 FROM bug_reports WHERE project=? AND number IS NULL", (project,)
+        ).fetchone():
+            raise ValueError(
+                "Uncertain issue. Run gate reconcile-issue before retrying"
+            )
+        if db.execute(
+            "SELECT 1 FROM publications WHERE project=? AND number IS NULL", (project,)
+        ).fetchone():
+            raise ValueError("Uncertain submission. Run gate reconcile before retrying")
+
+    def publish(self, plan, *, issue=None, submit=False, change_type=None, audit=None):
         ident = plan["identity"]
         project = project_url(ident["project"])
         repo = _repo(project)
+        if audit is not None:
+            payload, review, task, evidence = audit
+            packet = parse_object(payload)
+            facts = packet["task"]
+            original = facts.get("issue", {}).get("number")
+            if task.get("issue", {}).get("number") != original or (
+                issue is not None and original is not None and original != issue
+            ):
+                raise ValueError("The issue differs from the blind audit")
+            if original is not None:
+                issue = _positive(original)
+            if packet.get("identity") != ident or facts.get("kind") != task.get("kind"):
+                raise ValueError("Use the original audited task and patch")
+            draft(task, ident, review, evidence, verify_design)
         with self._lock(project):
             self._check(repo, issue)
             with self._db() as db:
@@ -412,30 +564,34 @@ class Authority:
                         status="already_published",
                         url=f"{project}/pull/{old['number']}",
                     )
-                if db.execute(
-                    "SELECT 1 FROM publications WHERE project=? AND number IS NULL",
-                    (project,),
-                ).fetchone():
-                    raise ValueError(
-                        "Uncertain submission. Run gate reconcile before retrying"
-                    )
+                self._no_pending(db, project)
             account = self.api.viewer_login()
             if (
                 account.lower() != grant["publisher"].lower()
-                or _metadata(self.api, repo) != grant["repository_id"]
+                or _metadata(
+                    self.api, repo, issues=grant["scope"] == "sweep-auto-fixes"
+                )
+                != grant["repository_id"]
             ):
                 raise ValueError("Publisher or repository identity changed")
             day = self._time().date()
             live = _live(self.api, repo, account, day, grant["max_open"])
             if day != self._time().date():
                 raise ValueError("UTC day changed. Recheck")
-            number = self._demand(repo, plan, issue, account)
+            number, body = self._demand(repo, plan, issue, account, grant, change_type)
             self._check(repo, number)
             if plan["demand_url"].lower() == grant["url"].lower():
                 raise ValueError("Project consent cannot also establish demand")
             candidate = f"issue/{number}"
             source = self._branches(repo, account, plan)
-            witness = _witness(self.api, repo, grant["url"], account, self._time())
+            witness = _witness(
+                self.api,
+                repo,
+                grant["url"],
+                account,
+                self._time(),
+                scope=grant["scope"],
+            )
             if witness != (grant["witness"], grant["expires"]):
                 raise ValueError("Grant changed. Verify the current permission")
             label = f"{account}:{plan['branch']}"
@@ -470,11 +626,26 @@ class Authority:
                     raise ValueError(
                         "Existing offline reservation. Resolve the prior submission first"
                     )
+                if submit and audit is None:
+                    raise ValueError("A fresh gate audit and clean runs are required")
+                if audit is not None:
+                    Gate.check_audit(db, ident, payload, review)
+                    if (
+                        evidence.get("identity") != ident
+                        or evidence.get("change_type") != change_type
+                        or plan.get("verification_sha256")
+                        != verification_digest(review, evidence)
+                    ):
+                        raise ValueError(
+                            "Use evidence for the approved review and patch"
+                        )
+                    check_clean_runs(ident, task, evidence, required=True)
                 if not submit:
                     return dict(
                         status="preview",
                         project=project,
                         remaining=left,
+                        body=body,
                         day_utc=day.isoformat(),
                         head=ident["head"],
                     )
@@ -494,6 +665,7 @@ class Authority:
             # Persist the intent before the only network write. A timeout retains the hold.
             with self._db() as db:
                 self._check(repo, number)
+                Gate.check_audit(db, ident, payload, review)
                 if self._grant(db, project) != grant or self._time().date() != day:
                     raise ValueError(
                         "Submission on hold. Reconcile after policy or UTC day changed"
@@ -506,10 +678,10 @@ class Authority:
                     base=plan["base_branch"],
                     head=source,
                     title=plan["title"],
-                    body=plan["approved_body"],
+                    body=body,
                 )
                 item = self.api.create_pull(repo, data)
-                return self._complete(db, project, row, item, account)
+                return dict(self._complete(db, project, row, item, account), body=body)
 
     def reconcile(self, project, *, confirm_absent=None):
         project = project_url(project)

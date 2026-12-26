@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 import hashlib
 import json
 import re
+import secrets
 import sqlite3
 import subprocess
 import tempfile
@@ -20,6 +21,9 @@ baseline, regression coverage, compatibility and omitted context. Look for a cou
 Abstain if evidence is incomplete. Return only JSON with verdict (approve, revise or abstain)
 and reason (one specific sentence). No patch or test claims."""
 PLATFORMS = ("linux", "windows")
+DEFAULT_PR_LIMIT = 3
+DAILY_ISSUE_LIMIT = 1
+CONSENT_SCOPES = ("sweep-publication", "sweep-issues", "sweep-auto-fixes")
 FEATURE_LABEL = re.compile(
     r"feature|enhancement|proposal|suggestion|wishlist", re.IGNORECASE
 )
@@ -178,20 +182,20 @@ def packet(task, head, diff):
         "task_id": task["id"],
         "patch_sha256": hashlib.sha256(diff.encode()).hexdigest(),
     }
+    # Allowlist the task facts. Keep recommendations and discussion out of review.
     context = {
-        k: task[k]
-        for k in (
-            "objective",
-            "kind",
-            "target",
-            "issue",
-            "hints",
-            "omitted",
-            "tree_truncated",
-        )
-        if k in task
+        "objective": task["objective"],
+        "kind": task.get("kind"),
+        "files": {entry["path"]: entry["content"] for entry in task["files"]},
+        "partial_snapshot": bool(task.get("omitted") or task.get("tree_truncated")),
     }
-    context["files"] = {entry["path"]: entry["content"] for entry in task["files"]}
+    if "issue" in task:
+        issue = task["issue"]
+        context["issue"] = {
+            k: issue[k]
+            for k in ("number", "title", "body", "body_truncated")
+            if k in issue
+        }
     payload = json.dumps(
         {"identity": identity, "task": context, "diff": diff},
         separators=(",", ":"),
@@ -236,12 +240,26 @@ def decision(value):
     return verdict, _text(value.get("reason"), "review reason")
 
 
-def save_audit(state, identity, raw, usage, error=None):
+def _audit_digest(*fields):
+    encoded = json.dumps(fields, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _revision(identity):
+    # Refreshing issue metadata creates a new task ID for the same patch.
+    return _audit_digest(
+        *(identity[k] for k in ("project", "base", "head", "patch_sha256"))
+    )
+
+
+def save_audit(state, identity, raw, usage, error=None, *, payload, nonce):
     record = {
         "identity": identity,
         "usage": usage,
         "reviewer": "audit/" + str(usage["reservation_id"]),
         "status": "review_saved",
+        "audit_nonce": nonce,
+        "response_sha256": hashlib.sha256(raw.encode()).hexdigest(),
     }
     if error is not None:
         record.update(status="provider_error", error=error)
@@ -259,6 +277,8 @@ def save_audit(state, identity, raw, usage, error=None):
         state / "audits" / identity["task_id"] / f"{usage['reservation_id']}.json",
         record,
     )
+    if record.get("verdict") == "approve":
+        Gate(state)._approve_audit(identity, payload, record)
     return {**record, "review": str(path)}
 
 
@@ -424,11 +444,24 @@ class Gate:
         self.path = state / "gate.sqlite3"
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS audit_receipts(
+                  revision TEXT PRIMARY KEY, request TEXT NOT NULL, approval TEXT);
                 CREATE TABLE IF NOT EXISTS authorizations(
                   project TEXT PRIMARY KEY, repository_id INTEGER UNIQUE NOT NULL, publisher TEXT NOT NULL,
                   url TEXT NOT NULL, witness INTEGER NOT NULL, expires TEXT NOT NULL,
-                  max_open INTEGER NOT NULL CHECK(max_open BETWEEN 1 AND 10));
+                  max_open INTEGER NOT NULL CHECK(max_open BETWEEN 1 AND 10),
+                  scope TEXT NOT NULL DEFAULT 'sweep-publication');
+                CREATE TABLE IF NOT EXISTS issue_grants(
+                  project TEXT PRIMARY KEY, repository_id INTEGER UNIQUE NOT NULL, publisher TEXT NOT NULL,
+                  url TEXT NOT NULL, witness INTEGER NOT NULL, expires TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS revoked(url TEXT PRIMARY KEY COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS bug_reports(
+                  project TEXT NOT NULL, digest TEXT NOT NULL, repository_id INTEGER NOT NULL,
+                  publisher TEXT NOT NULL, consent TEXT NOT NULL, scope TEXT NOT NULL,
+                  revision TEXT NOT NULL, started TEXT NOT NULL, number INTEGER,
+                  created TEXT, updated TEXT, PRIMARY KEY(project,digest), UNIQUE(project,number));
+                CREATE UNIQUE INDEX IF NOT EXISTS pending_report ON bug_reports(project) WHERE number IS NULL;
+                CREATE INDEX IF NOT EXISTS report_day ON bug_reports(project,created);
                 CREATE TABLE IF NOT EXISTS publications(
                   project TEXT NOT NULL, candidate TEXT NOT NULL, head TEXT NOT NULL, digest TEXT NOT NULL,
                   branch TEXT NOT NULL, target TEXT NOT NULL, started TEXT NOT NULL,
@@ -448,6 +481,61 @@ class Gate:
                 columns = {r[1] for r in db.execute("PRAGMA table_info(publications)")}
                 if "approved_base" not in columns:
                     db.execute("ALTER TABLE publications ADD COLUMN approved_base TEXT")
+                columns = {
+                    r[1] for r in db.execute("PRAGMA table_info(authorizations)")
+                }
+                if "scope" not in columns:
+                    db.execute(
+                        "ALTER TABLE authorizations ADD COLUMN scope TEXT NOT NULL DEFAULT 'sweep-publication'"
+                    )
+
+    def begin_audit(self, identity, payload):
+        """Invalidate the prior approval before starting a fresh provider request."""
+        nonce = secrets.token_hex(16)
+        with closing(sqlite3.connect(self.path, timeout=35)) as db, db:
+            db.execute(
+                "INSERT OR REPLACE INTO audit_receipts VALUES(?,?,NULL)",
+                (_revision(identity), _audit_digest(SYSTEM, payload, nonce)),
+            )
+        return nonce
+
+    def _approve_audit(self, identity, payload, review):
+        with closing(sqlite3.connect(self.path, timeout=35)) as db, db:
+            update = db.execute(
+                """UPDATE audit_receipts SET approval=?
+                   WHERE revision=? AND request=? AND approval IS NULL""",
+                (
+                    _audit_digest(review),
+                    _revision(identity),
+                    _audit_digest(SYSTEM, payload, review["audit_nonce"]),
+                ),
+            )
+            if not update.rowcount:
+                raise ValueError(
+                    "This gate audit was superseded. Check the latest review"
+                )
+
+    def require_audit(self, identity, payload, review):
+        """Match every field in the review to the current blind approval on this host."""
+        with closing(sqlite3.connect(self.path, timeout=35)) as db:
+            self.check_audit(db, identity, payload, review)
+
+    @staticmethod
+    def check_audit(db, identity, payload, review):
+        """Repeat the receipt check inside the final publishing transaction."""
+        found = db.execute(
+            """SELECT 1 FROM audit_receipts
+               WHERE revision=? AND request=? AND approval=?""",
+            (
+                _revision(identity),
+                _audit_digest(SYSTEM, payload, review.get("audit_nonce")),
+                _audit_digest(review),
+            ),
+        ).fetchone()
+        if not found:
+            raise ValueError(
+                "Run gate audit on this coordinator. Use the latest unedited approval"
+            )
 
     def policy(self, project, cap, consent):
         project = project_url(project)
@@ -456,16 +544,19 @@ class Gate:
         consent = _text(consent, "consent record")
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            grant = db.execute(
-                "SELECT url FROM authorizations WHERE project=?", (project,)
-            ).fetchone()
-            if grant:
+            grants = db.execute(
+                """SELECT url FROM authorizations WHERE project=?
+                   UNION ALL SELECT url FROM issue_grants WHERE project=?""",
+                (project, project),
+            ).fetchall()
+            if grants:
                 if cap:
                     raise ValueError(
                         "Use gate authorize to change an active publication policy"
                     )
-                db.execute("INSERT OR IGNORE INTO revoked VALUES(?)", grant)
+                db.executemany("INSERT OR IGNORE INTO revoked VALUES(?)", grants)
                 db.execute("DELETE FROM authorizations WHERE project=?", (project,))
+                db.execute("DELETE FROM issue_grants WHERE project=?", (project,))
             db.execute(
                 "INSERT OR REPLACE INTO policy VALUES(?,?,?)", (project, consent, cap)
             )
@@ -543,7 +634,9 @@ def add_gate_parser(commands):
         "enroll", help="Record a project's consent and daily cap on the coordinator"
     )
     enroll.add_argument("project", help="Canonical HTTPS project URL")
-    enroll.add_argument("--limit", type=int, default=1, choices=range(1, 11))
+    enroll.add_argument(
+        "--limit", type=int, default=DEFAULT_PR_LIMIT, choices=range(1, 11)
+    )
     enroll.add_argument(
         "--consent", required=True, help="Reference to the maintainer's permission"
     )
@@ -555,16 +648,58 @@ def add_gate_parser(commands):
     )
     auth.add_argument("project")
     auth.add_argument(
-        "--consent", required=True, help="URL of the publication consent comment"
+        "--consent", required=True, help="URL of the maintainer's consent comment"
+    )
+    auth.add_argument(
+        "--scope",
+        choices=CONSENT_SCOPES,
+        default="sweep-publication",
+        help="Exact grant scope in the consent comment (default: sweep-publication)",
     )
     for option in ("--limit", "--max-open"):
-        auth.add_argument(option, type=int, default=1, choices=range(1, 11))
+        auth.add_argument(
+            option,
+            type=int,
+            default=DEFAULT_PR_LIMIT,
+            choices=range(1, 11),
+            help=f"PR limit (default: {DEFAULT_PR_LIMIT})",
+        )
+    inventory = actions.add_parser(
+        "permissions",
+        allow_abbrev=False,
+        help="List coordinator grants, pauses and exclusions",
+    )
+    inventory.add_argument(
+        "--verify",
+        action="store_true",
+        help="Recheck eligible grants using read-only GitHub requests",
+    )
     recover = actions.add_parser(
         "reconcile",
         allow_abbrev=False,
         help="Recover an interrupted publication without resending",
     )
     recover.add_argument("project")
+    issue = actions.add_parser(
+        "issue", allow_abbrev=False, help="Preview one AI-discovered bug report"
+    )
+    source = issue.add_mutually_exclusive_group(required=True)
+    source.add_argument("--report", type=Path, help="Reviewed report JSON")
+    source.add_argument(
+        "--template", action="store_true", help="Print a blank report form"
+    )
+    mode = issue.add_mutually_exclusive_group()
+    mode.add_argument("--submit", action="store_true", help="File one authorized issue")
+    mode.add_argument(
+        "--offline", action="store_true", help="Render a local draft without GitHub"
+    )
+    issues_recovery = actions.add_parser(
+        "reconcile-issue",
+        allow_abbrev=False,
+        help="Recover an interrupted issue without resending",
+    )
+    issues_recovery.add_argument("project")
+    issues_recovery.add_argument("--confirm-absent", metavar="REPORT_SHA256")
     recover.add_argument(
         "--confirm-absent",
         metavar="HEAD_SHA",
@@ -620,15 +755,53 @@ def add_gate_parser(commands):
             command.add_argument("--attempt", default="first")
 
 
+def check_clean_runs(identity, task, evidence, *, required):
+    runs = evidence["runs"]
+    if not any("clean_receipt" in runs[p] for p in PLATFORMS) and not required:
+        return False
+    records = []
+    for platform in PLATFORMS:
+        run = runs[platform]
+        receipt = run.get("clean_receipt")
+        if not isinstance(receipt, dict):
+            raise ValueError(
+                f"Supply a fresh clean_receipt from the {platform} verifier"
+            )
+        from .clean_run import validate_receipt
+
+        validate_receipt(
+            receipt,
+            identity,
+            platform,
+            run,
+            performance=task.get("kind") == "performance",
+        )
+        records.append((receipt["recipe_sha256"], receipt["fixtures"]))
+    if records[0] != records[1]:
+        raise ValueError("Both verifiers must use the same test recipe and fixtures")
+    return True
+
+
 def gate_command(args, config, state):
     from . import cli
 
     from .publication import Authority, plan_template
 
+    if args.action == "permissions":
+        from .permissions import permissions
+
+        cli._emit(
+            permissions(Authority(Gate(state), config=config), verify=args.verify)
+        )
+        return 0
     if args.action == "authorize":
         cli._emit(
             Authority(Gate(state), config=config).authorize(
-                args.project, args.consent, limit=args.limit, max_open=args.max_open
+                args.project,
+                args.consent,
+                limit=args.limit,
+                max_open=args.max_open,
+                scope=args.scope,
             )
         )
         return 0
@@ -636,6 +809,27 @@ def gate_command(args, config, state):
         result = Authority(Gate(state), config=config).reconcile(
             args.project, confirm_absent=args.confirm_absent
         )
+        cli._emit(result)
+        return 1 if result["status"] == "uncertain" else 0
+    if args.action in ("issue", "reconcile-issue"):
+        from .bug_reports import IssueAuthority, template
+
+        if args.action == "issue" and args.template:
+            if args.submit or args.offline:
+                raise ValueError("Use --template on its own")
+            cli._emit(template())
+            return 0
+        authority = IssueAuthority(Gate(state), config=config)
+        if args.action == "reconcile-issue":
+            result = authority.reconcile_issue(
+                args.project, confirm_absent=args.confirm_absent
+            )
+        else:
+            result = authority.file_report(
+                parse_object(cli._read_text(args.report)),
+                submit=args.submit,
+                offline=args.offline,
+            )
         cli._emit(result)
         return 1 if result["status"] == "uncertain" else 0
     if args.action in ("enroll", "pause"):
@@ -674,15 +868,20 @@ def gate_command(args, config, state):
     review = parse_object(cli._read_text(args.review))
     evidence = parse_object(cli._read_text(args.evidence))
     body = draft(task, identity, review, evidence, verify_design)
+    clean = check_clean_runs(
+        identity, task, evidence, required=args.action == "publish"
+    )
     key = hashlib.sha256(body.encode()).hexdigest()[:16]
     path = cli._atomic_write(directory / f"draft-{key}.md", body)
     fingerprint = verification_digest(review, evidence)
     result = {
         "status": "evidence_checked",
+        "clean_runs_verified": clean,
         "publication": "local_only",
         "verification_sha256": fingerprint,
     }
     if args.action == "publish":
+        Gate(state).require_audit(identity, payload, review)
         plan = parse_object(cli._read_text(args.plan))
         if plan.get("identity") != identity:
             raise ValueError("Publication plan differs from the reviewed patch")
@@ -712,13 +911,17 @@ def gate_command(args, config, state):
             )
         if not isinstance(plan.get("approved_body"), str):
             raise ValueError("Provide the approved public body in the publication plan")
-        key = hashlib.sha256(plan["approved_body"].encode()).hexdigest()[:16]
-        path = cli._atomic_write(
-            directory / f"publication-{key}.md", plan["approved_body"]
-        )
         result = Authority(Gate(state), config=config).publish(
-            plan, issue=task.get("issue", {}).get("number"), submit=args.submit
+            plan,
+            issue=task.get("issue", {}).get("number"),
+            submit=args.submit,
+            change_type=evidence["change_type"],
+            audit=(payload, review, task, evidence),
         )
+        if "body" in result:
+            approved = result.pop("body")
+            key = hashlib.sha256(approved.encode()).hexdigest()[:16]
+            path = cli._atomic_write(directory / f"publication-{key}.md", approved)
     if args.action == "reserve":
         result = Gate(state).reserve(task, identity, args.external_count)
     cli._emit({**result, "draft": str(path), "head": args.head})
