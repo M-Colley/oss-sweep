@@ -187,21 +187,29 @@ class _IssueWorkLink(_BodyLinks):
     _claim = re.compile(_action + r"\s+" + _suffix, re.IGNORECASE)
     _claim_with_colon = re.compile(_action + r"(?:\s*:\s*|\s+)" + _suffix, re.IGNORECASE)
     _title_action = re.compile(r"^" + _action + r"\b", re.IGNORECASE)
+    _closing_list_start = re.compile(r"\s*(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed))\s+", re.IGNORECASE)
+    _closing_list_separator = re.compile(r"\s*,\s*")
 
     _headings = {"h1", "h2", "h3", "h4", "h5", "h6"}
 
     def __init__(self, issue_url, *, allow_colon=False, allow_related_checklist=False):
         super().__init__()
         self.issue_url = issue_url.casefold()
+        self.issue_path = self.issue_url.rsplit("/", 1)[0] + "/"
         self.issue_label = "#" + issue_url.rsplit("/", 1)[1]
         self.claim = self._claim_with_colon if allow_colon else self._claim
         self.allow_related_checklist = allow_related_checklist
         self.related_section = False
         self.related_stage = None
         self.related_text = ""
+        self.closing_list_can_start = False
+        self.closing_list_contains_issue = None
         self.found = False
 
     def handle_starttag(self, tag, attrs):
+        if tag in self._boundary or tag in self._quoted:
+            self.closing_list_can_start = tag in self._boundary and not self.quoted
+            self.closing_list_contains_issue = None
         if self.allow_related_checklist and not self.quoted:
             if tag in self._headings:
                 self.related_section = False
@@ -223,6 +231,11 @@ class _IssueWorkLink(_BodyLinks):
         super().handle_starttag(tag, attrs)
 
     def handle_endtag(self, tag):
+        if tag in self._boundary:
+            if self.closing_list_contains_issue and self.prefix.strip() in {"", "."}:
+                self.found = True
+            self.closing_list_can_start = False
+            self.closing_list_contains_issue = None
         if self.allow_related_checklist and not self.quoted:
             if tag in self._headings:
                 heading = " ".join(self.prefix.casefold().split())
@@ -237,6 +250,9 @@ class _IssueWorkLink(_BodyLinks):
         super().handle_endtag(tag)
 
     def handle_data(self, data):
+        if len(self.prefix) + len(data) > 200:
+            self.closing_list_can_start = False
+            self.closing_list_contains_issue = None
         if self.related_stage is not None:
             if len(self.related_text) + len(data) > 200:
                 self.related_stage = None
@@ -254,7 +270,9 @@ class _IssueWorkLink(_BodyLinks):
                 and cls._negation.search(summary) is None)
 
     def visit_link(self, attrs):
-        matches_issue = (attrs.get("href") or "").casefold() == self.issue_url
+        href = (attrs.get("href") or "").casefold()
+        matches_issue = href == self.issue_url
+        self._visit_closing_list_link(attrs, href, matches_issue)
         if self.related_stage is not None:
             prefix = " ".join(self.related_text.casefold().split())
             related_link = self.related_stage == "prefix" and prefix == "related to" and matches_issue
@@ -263,6 +281,19 @@ class _IssueWorkLink(_BodyLinks):
         claim = self.claim.search(self.prefix)
         if matches_issue and claim and not self._negation.search(self.prefix[:claim.start()]):
             self.found = True
+
+    def _visit_closing_list_link(self, attrs, href, matches_issue):
+        # GitHub applies the closing keyword only to the first issue in this list.
+        issue_link = (attrs.get("data-hovercard-type") == "issue"
+                      and re.fullmatch(r"[1-9][0-9]{0,9}", href.removeprefix(self.issue_path)))
+        if issue_link and self.closing_list_can_start and self._closing_list_start.fullmatch(self.prefix):
+            self.closing_list_contains_issue = False
+        elif (issue_link and self.closing_list_contains_issue is not None
+              and self._closing_list_separator.fullmatch(self.prefix)):
+            self.closing_list_contains_issue = self.closing_list_contains_issue or matches_issue
+        else:
+            self.closing_list_contains_issue = None
+        self.closing_list_can_start = False
 
 
 class _IssueReferenceLink(_BodyLinks):
