@@ -301,6 +301,42 @@ def _literal(value):
     return re.sub(r"([\\\[\]`*_#|!~])", r"\\\1", value)
 
 
+def _regression_lines(lines, runs):
+    for platform, label in zip(PLATFORMS, ("Linux", "Windows")):
+        run = runs[platform]
+        if not isinstance(run, dict):
+            raise ValueError(f"Invalid {label} run")
+        before = run.get("before_exit")
+        if (
+            type(before) is not int
+            or not 1 <= before <= 255
+            or any(
+                type(run.get(k)) is not int or run[k] != 0
+                for k in ("after_exit", "suite_exit")
+            )
+        ):
+            raise ValueError(
+                f"{label} needs the expected baseline failure and passing regression and suite"
+            )
+        data = {
+            k: _literal(_text(run.get(k), k))
+            for k in ("environment", "regression", "suite", "failure", "artifact")
+        }
+        lines += [
+            f"**{label}** ({data['environment']}). {data['regression']} exited {before} on the base and 0 on the head. "
+            f"Observed failure evidence was {data['failure']}. {data['suite']} exited 0 on the head. Evidence is at {data['artifact']}.",
+            "",
+        ]
+
+
+def verification_digest(review, evidence):
+    """Bind the operator's plan to the exact approved review and recorded measurements."""
+    content = json.dumps(
+        [review, evidence], allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
 def draft(task, identity, review, evidence, verify=None):
     if review.get("identity") != identity or evidence.get("identity") != identity:
         raise ValueError(
@@ -353,31 +389,12 @@ def draft(task, identity, review, evidence, verify=None):
         f"Tested base `{identity['base']}` and head `{identity['head']}`.",
         "",
     ]
-    for platform, label in zip(PLATFORMS, ("Linux", "Windows")):
-        run = runs[platform]
-        if not isinstance(run, dict):
-            raise ValueError(f"Invalid {label} run")
-        before = run.get("before_exit")
-        if (
-            type(before) is not int
-            or not 1 <= before <= 255
-            or any(
-                type(run.get(k)) is not int or run[k] != 0
-                for k in ("after_exit", "suite_exit")
-            )
-        ):
-            raise ValueError(
-                f"{label} needs the expected baseline failure and passing regression and suite"
-            )
-        data = {
-            k: _literal(_text(run.get(k), k))
-            for k in ("environment", "regression", "suite", "failure", "artifact")
-        }
-        lines += [
-            f"**{label}** ({data['environment']}). {data['regression']} exited {before} on the base and 0 on the head. "
-            f"Observed failure evidence was {data['failure']}. {data['suite']} exited 0 on the head. Evidence is at {data['artifact']}.",
-            "",
-        ]
+    if task.get("kind") == "performance":
+        from .performance import report
+
+        lines += report(identity, evidence)
+    else:
+        _regression_lines(lines, runs)
     lines += [
         "## Review and limitations",
         "",
@@ -407,6 +424,18 @@ class Gate:
         self.path = state / "gate.sqlite3"
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
+                CREATE TABLE IF NOT EXISTS authorizations(
+                  project TEXT PRIMARY KEY, repository_id INTEGER UNIQUE NOT NULL, publisher TEXT NOT NULL,
+                  url TEXT NOT NULL, witness INTEGER NOT NULL, expires TEXT NOT NULL,
+                  max_open INTEGER NOT NULL CHECK(max_open BETWEEN 1 AND 10));
+                CREATE TABLE IF NOT EXISTS revoked(url TEXT PRIMARY KEY COLLATE NOCASE);
+                CREATE TABLE IF NOT EXISTS publications(
+                  project TEXT NOT NULL, candidate TEXT NOT NULL, head TEXT NOT NULL, digest TEXT NOT NULL,
+                  branch TEXT NOT NULL, target TEXT NOT NULL, started TEXT NOT NULL,
+                  number INTEGER, created TEXT, approved_base TEXT NOT NULL,
+                  PRIMARY KEY(project,candidate), UNIQUE(project,head), UNIQUE(project,digest));
+                CREATE UNIQUE INDEX IF NOT EXISTS one_pending ON publications(project) WHERE number IS NULL;
+                CREATE INDEX IF NOT EXISTS sent_by_day ON publications(project,created);
                 CREATE TABLE IF NOT EXISTS policy(
                   project TEXT PRIMARY KEY, consent TEXT NOT NULL, cap INTEGER CHECK(cap BETWEEN 0 AND 10));
                 CREATE TABLE IF NOT EXISTS reservations(
@@ -414,6 +443,11 @@ class Gate:
                   PRIMARY KEY(project,candidate), UNIQUE(project,head), UNIQUE(project,digest));
                 CREATE INDEX IF NOT EXISTS by_day ON reservations(project,day);
             """)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                columns = {r[1] for r in db.execute("PRAGMA table_info(publications)")}
+                if "approved_base" not in columns:
+                    db.execute("ALTER TABLE publications ADD COLUMN approved_base TEXT")
 
     def policy(self, project, cap, consent):
         project = project_url(project)
@@ -421,6 +455,17 @@ class Gate:
             raise ValueError("The daily cap must be between 0 and 10")
         consent = _text(consent, "consent record")
         with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            grant = db.execute(
+                "SELECT url FROM authorizations WHERE project=?", (project,)
+            ).fetchone()
+            if grant:
+                if cap:
+                    raise ValueError(
+                        "Use gate authorize to change an active publication policy"
+                    )
+                db.execute("INSERT OR IGNORE INTO revoked VALUES(?)", grant)
+                db.execute("DELETE FROM authorizations WHERE project=?", (project,))
             db.execute(
                 "INSERT OR REPLACE INTO policy VALUES(?,?,?)", (project, consent, cap)
             )
@@ -449,6 +494,10 @@ class Gate:
             ).fetchone()
             if not row or not row[0]:
                 raise ValueError("Project is paused or lacks a recorded enrollment")
+            if db.execute(
+                "SELECT 1 FROM authorizations WHERE project=?", (project,)
+            ).fetchone():
+                raise ValueError("Use gate publish for a verified project")
             used = db.execute(
                 "SELECT COUNT(*) FROM reservations WHERE project=? AND day=?",
                 (project, day),
@@ -487,7 +536,7 @@ def add_gate_parser(commands):
 
     gate = commands.add_parser(
         "gate",
-        help="Check independent review and Linux/Windows evidence before local reservation",
+        help="Check reviewed evidence and manage single-coordinator publication",
     )
     actions = gate.add_subparsers(dest="action", required=True)
     enroll = actions.add_parser(
@@ -498,7 +547,29 @@ def add_gate_parser(commands):
     enroll.add_argument(
         "--consent", required=True, help="Reference to the maintainer's permission"
     )
-    actions.add_parser("pause", help="Block new reservations").add_argument("project")
+    actions.add_parser(
+        "pause", help="Revoke consent and stop reservations"
+    ).add_argument("project")
+    auth = actions.add_parser(
+        "authorize", help="Verify a maintainer grant for this publishing account"
+    )
+    auth.add_argument("project")
+    auth.add_argument(
+        "--consent", required=True, help="URL of the publication consent comment"
+    )
+    for option in ("--limit", "--max-open"):
+        auth.add_argument(option, type=int, default=1, choices=range(1, 11))
+    recover = actions.add_parser(
+        "reconcile",
+        allow_abbrev=False,
+        help="Recover an interrupted publication without resending",
+    )
+    recover.add_argument("project")
+    recover.add_argument(
+        "--confirm-absent",
+        metavar="HEAD_SHA",
+        help="Manually clear an absent submission after investigation",
+    )
     for name, description in (
         ("prepare", "Export a blind review prompt and blank evidence forms"),
         ("audit", "Request a fresh, budgeted reviewer session"),
@@ -506,17 +577,37 @@ def add_gate_parser(commands):
             "check",
             "Check evidence and any feature's design agreement; render a local PR draft",
         ),
-        ("reserve", "Check evidence and consume one coordinator slot without posting"),
+        ("reserve", "Consume an offline planning slot without permission to publish"),
+        ("publish", "Preview a GitHub submission. Only --submit creates a PR"),
     ):
-        command = actions.add_parser(name, help=description)
+        command = actions.add_parser(
+            name, help=description, allow_abbrev=name != "publish"
+        )
         command.add_argument("task", type=Path)
         command.add_argument(
             "--checkout", type=Path, required=True, help="Trusted local Git repository"
         )
         command.add_argument("--head", required=True, help="Patched commit SHA")
-        if name in ("check", "reserve"):
+        if name in ("check", "reserve", "publish"):
             command.add_argument("--review", type=Path, required=True)
             command.add_argument("--evidence", type=Path, required=True)
+        if name == "publish":
+            command.add_argument(
+                "--plan",
+                type=Path,
+                required=True,
+                help="Trusted operator-approved plan",
+            )
+            command.add_argument(
+                "--input",
+                type=Path,
+                help="Benchmark fixture required for performance work",
+            )
+            command.add_argument(
+                "--submit",
+                action="store_true",
+                help="Create one approved GitHub pull request",
+            )
         if name == "reserve":
             command.add_argument(
                 "--external-count",
@@ -532,6 +623,21 @@ def add_gate_parser(commands):
 def gate_command(args, config, state):
     from . import cli
 
+    from .publication import Authority, plan_template
+
+    if args.action == "authorize":
+        cli._emit(
+            Authority(Gate(state), config=config).authorize(
+                args.project, args.consent, limit=args.limit, max_open=args.max_open
+            )
+        )
+        return 0
+    if args.action == "reconcile":
+        result = Authority(Gate(state), config=config).reconcile(
+            args.project, confirm_absent=args.confirm_absent
+        )
+        cli._emit(result)
+        return 1 if result["status"] == "uncertain" else 0
     if args.action in ("enroll", "pause"):
         cap = args.limit if args.action == "enroll" else 0
         cli._emit(
@@ -545,6 +651,7 @@ def gate_command(args, config, state):
     if args.action == "prepare":
         review, evidence = templates(identity)
         for file, form in (
+            ("publication.example.json", plan_template(identity)),
             ("review.example.json", review),
             ("evidence.example.json", evidence),
         ):
@@ -569,7 +676,49 @@ def gate_command(args, config, state):
     body = draft(task, identity, review, evidence, verify_design)
     key = hashlib.sha256(body.encode()).hexdigest()[:16]
     path = cli._atomic_write(directory / f"draft-{key}.md", body)
-    result = {"status": "evidence_checked", "publication": "local_only"}
+    fingerprint = verification_digest(review, evidence)
+    result = {
+        "status": "evidence_checked",
+        "publication": "local_only",
+        "verification_sha256": fingerprint,
+    }
+    if args.action == "publish":
+        plan = parse_object(cli._read_text(args.plan))
+        if plan.get("identity") != identity:
+            raise ValueError("Publication plan differs from the reviewed patch")
+        if plan.get("verification_sha256") != fingerprint:
+            raise ValueError(
+                "Review or evidence differs from the approved plan. Repeat gate check and review the new results"
+            )
+        if task.get("base_branch") and task["base_branch"] != plan.get("base_branch"):
+            raise ValueError("Publication must target the task's base branch")
+        if task.get("kind") == "performance":
+            if args.input is None:
+                raise ValueError("Pass --input for the recorded performance fixture")
+            with args.input.open("rb") as stream:
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if digest != evidence["performance"]["input_sha256"]:
+                raise ValueError("Benchmark input changed. Rerun the comparison")
+            from .performance import report
+
+            marker = "{{performance_table}}"
+            approved = plan.get("approved_body")
+            if not isinstance(approved, str) or approved.count(marker) != 1:
+                raise ValueError(
+                    "Include exactly one {{performance_table}} in the approved body"
+                )
+            plan["approved_body"] = approved.replace(
+                marker, "\n".join(report(identity, evidence))
+            )
+        if not isinstance(plan.get("approved_body"), str):
+            raise ValueError("Provide the approved public body in the publication plan")
+        key = hashlib.sha256(plan["approved_body"].encode()).hexdigest()[:16]
+        path = cli._atomic_write(
+            directory / f"publication-{key}.md", plan["approved_body"]
+        )
+        result = Authority(Gate(state), config=config).publish(
+            plan, issue=task.get("issue", {}).get("number"), submit=args.submit
+        )
     if args.action == "reserve":
         result = Gate(state).reserve(task, identity, args.external_count)
     cli._emit({**result, "draft": str(path), "head": args.head})

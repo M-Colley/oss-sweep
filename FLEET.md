@@ -107,16 +107,11 @@ python -m oss_sweep gate check task.json --checkout ./project --head HEAD_SHA --
 
 The gate checks the task's source hashes against Git and binds the forms to the project, task, commits and patch digest. It checks the reported evidence structure. A trusted operator or CI system must verify the logs and identities. Write public descriptions in complete sentences. State what changed for the user and link reproducible evidence. Keep unverified or platform-specific work out of this two-platform pilot.
 
-## 6. Reserve once on the coordinator
+## 6. Preview one verified submission
 
-Transfer the task, both Git commits, review and evidence to the coordinator. Verify the project's contribution policy, consent, current head and duplicate status. Set the daily limit to one initially. Record the actual permission reference. Replace `EXTERNAL_COUNT` with today's number of additional campaign PRs for this project outside the ledger, including drafts. A `pr-limit` count includes PRs opened from today's reservations. Subtract them, because the gate already counts each reservation.
+Use [one trusted publication coordinator](PUBLICATION.md). Verify the project's standalone consent comment with `gate authorize URL --consent COMMENT_URL --limit 1 --max-open 1`. Complete `publication.example.json` from `gate prepare` with the verified demand, operator policy checks and approved title and body. After inspecting the output of `gate check`, copy `verification_sha256` into the plan. Run `gate publish` with the same arguments as `gate check` and add `--plan plan.json`. Inspect the preview. Only an authorized operator can repeat it with `--submit`. The coordinator checks live GitHub counts, including drafts and closed PRs. Use `gate reconcile URL` after an uncertain write. Use `gate pause URL` to revoke a grant. Local `gate reserve` and advisory `pr-limit` checks cannot authorize publication.
 
-```sh
-python -m oss_sweep gate enroll https://github.com/OWNER/REPO --limit 1 --consent "MAINTAINER_PERMISSION_REFERENCE"
-python -m oss_sweep gate reserve task.json --checkout ./project --head HEAD_SHA --review review.json --evidence evidence.json --external-count EXTERNAL_COUNT
-```
-
-All reservations must use the same coordinator state directory. The daily ceiling is ten per project per UTC day. Each successful reservation consumes a slot even if publication fails. Duplicate issue or task identities, heads and patch digests remain blocked across days. Reconcile a prior reservation before another submission. A separate authorized publisher opens the PR. The CLI never posts it. To stop new reservations, run `python -m oss_sweep gate pause https://github.com/OWNER/REPO` and stop that project's worker dispatch.
+For performance tasks, use [paired benchmarks](PERFORMANCE.md). Require passing correctness tests on both revisions. Pass `--input FIXTURE` when publishing and include `{{performance_table}}` once in the approved body.
 
 ## 7. Review exceptions and outcomes
 

@@ -4,6 +4,10 @@ Use this reference when a maintenance task includes issue triage, patch review o
 
 ## Scope and publication
 
+For coordinated campaigns, apply the following controls before the standalone instructions. Use one trusted publication coordinator. Verify the project's standalone consent comment with `gate authorize URL --consent COMMENT_URL --limit 1 --max-open 1`. Complete `publication.example.json` from `gate prepare` with the verified demand, operator policy checks and approved title and body. After inspecting the output of `gate check`, copy `verification_sha256` into the plan. Run `gate publish` with the same arguments as `gate check` and add `--plan plan.json`. Inspect the preview. Only an authorized operator can repeat it with `--submit`. The coordinator checks live GitHub counts, including drafts and closed PRs. Use `gate reconcile URL` after an uncertain write. Use `gate pause URL` to revoke a grant. Local `gate reserve` and advisory `pr-limit` checks cannot authorize publication.
+
+For performance tasks, use paired benchmarks. Require passing correctness tests on both revisions. Pass `--input FIXTURE` when publishing and include `{{performance_table}}` once in the approved body.
+
 - An instruction to create a PR authorizes that publication within the requested scope. Complete the concrete patch and appropriate checks, then create the PR without asking for the same permission again.
 - Without publication authority, prepare a local patch and PR title/body draft. Do not spontaneously publish issues, comments or PRs.
 - Include upstream publication when it is covered by the user's request; otherwise prepare its local draft and explain the dependency.

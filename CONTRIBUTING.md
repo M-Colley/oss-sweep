@@ -1,6 +1,6 @@
 # Contributing
 
-Start with the demo, repository groups and upgrade-planning recipes in [README.md](README.md), then follow its local worker recipe. [ARCHITECTURE.md](ARCHITECTURE.md) describes the community-service design; [INTEGRATIONS.md](INTEGRATIONS.md) covers external agents and links their official documentation. This release plans, queues and produces local proposals. Sandboxed validation, subscription sign-in and shared coordination remain future work.
+Start with the demo, repository groups and upgrade-planning recipes in [README.md](README.md), then follow its local worker recipe. [ARCHITECTURE.md](ARCHITECTURE.md) describes the community-service design; [INTEGRATIONS.md](INTEGRATIONS.md) covers external agents and links their official documentation. Workers prepare local proposals. Only the trusted [coordinator](PUBLICATION.md) can submit a reviewed candidate with explicit authorization. Use a simulated GitHub transport in tests, including for interrupted submissions and maintainer revocation.
 
 Use Python 3.13 or newer and run:
 
